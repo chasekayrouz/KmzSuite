@@ -597,7 +597,7 @@ def render_with_layout(traces, options):
             if len(points) == 1 and ymin <= points[0][1] <= ymax:
                 element("circle", cx=_number(px(points[0][0])), cy=_number(py(points[0][1])),
                         r=_number(options.linewidth/2), fill=color, id=identity)
-        if options.spectrum:
+        if options.spectrum and trace.unit != 'mAU':
             shift = 0 if options.layout == 'overlay' else (len(traces) - 1 - index) * options.offset
             candidates = select_peak_labels(np.asarray(trace.rt) + shift, np.asarray(trace.y), options.xmin, options.xmax,
                                              centroid=trace.centroid, view_width_px=pw)
@@ -605,7 +605,7 @@ def render_with_layout(traces, options):
                 y = intensity + baseline
                 if not ymin <= y <= ymax or py(y) < top + tf * 1.5:
                     continue
-                label = f'{position-shift:g}' if trace.unit == 'mAU' else format_mz_label(position-shift)
+                label = format_mz_label(position-shift)
                 label_x = min(left+pw-len(label)*tf*.3, max(left+len(label)*tf*.3, px(position)))
                 box = (label_x-len(label)*tf*.3-2, py(y)-tf*1.5, label_x+len(label)*tf*.3+2, py(y))
                 if any(box[0] < other[2] and box[2] > other[0] and box[1] < other[3] and box[3] > other[1] for other in peak_boxes):

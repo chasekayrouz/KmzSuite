@@ -2,6 +2,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 import errno
+import hashlib
 import os
 import sys
 import subprocess
@@ -27,6 +28,13 @@ def unsupported_link(monkeypatch):
     monkeypatch.setattr('kmzconvert_core.writer.os.link', unsupported)
 
 
+@pytest.fixture
+def copy_fallback(unsupported_link, monkeypatch):
+    def refused(*args):
+        raise PermissionError(errno.EACCES, 'Cannot replace open file')
+    monkeypatch.setattr(os, 'replace', refused)
+
+
 def test_atomic_publication_uses_link_without_copy(synthetic, tmp_path, monkeypatch):
     real_link = os.link
     calls = []
@@ -45,15 +53,87 @@ def test_atomic_publication_uses_link_without_copy(synthetic, tmp_path, monkeypa
 
 
 @pytest.mark.parametrize('code', sorted({errno.ENOTSUP, errno.EOPNOTSUPP}))
-def test_unsupported_link_copies_identical_completed_file(synthetic, tmp_path, monkeypatch, code):
+def test_unsupported_link_renames_identical_completed_file(synthetic, tmp_path, monkeypatch, code):
+    expected = write_mzml(synthetic, tmp_path/'expected.mzML').read_bytes()
+    real_replace, real_digest, real_open = os.replace, hashlib.file_digest, Path.open
+    reservations = []
+    def track_open(path, mode='r', *args, **kwargs):
+        stream = real_open(path, mode, *args, **kwargs)
+        if mode == 'xb':
+            reservations.append(stream)
+        return stream
     def unsupported(*args):
         raise OSError(code, 'Operation not supported')
+    def replace(source, destination):
+        reservation, = reservations
+        assert os.path.samestat(os.fstat(reservation.fileno()), destination.stat())
+        assert destination.stat().st_size == 0
+        real_replace(source, destination)
+        assert not source.exists()
+    def digest(file, algorithm):
+        assert algorithm != 'sha256'
+        return real_digest(file, algorithm)
+    def unexpected_copy(*args, **kwargs):
+        pytest.fail('Successful rename must not copy')
     monkeypatch.setattr('kmzconvert_core.writer.os.link', unsupported)
-    expected = write_mzml(synthetic, tmp_path/'expected.mzML').read_bytes()
-    actual = write_mzml(synthetic, tmp_path/'copied.mzML')
+    monkeypatch.setattr(os, 'replace', replace)
+    monkeypatch.setattr(Path, 'open', track_open)
+    monkeypatch.setattr(hashlib, 'file_digest', digest)
+    monkeypatch.setattr('kmzconvert_core.writer.shutil.copyfileobj', unexpected_copy)
+    actual = write_mzml(synthetic, tmp_path/'renamed.mzML')
     assert actual.read_bytes() == expected
     assert check_index(actual)['checksum_valid']
     assert not list(tmp_path.glob('.kmzconvert-*.tmp'))
+
+
+def test_refused_rename_uses_verified_copy(synthetic, tmp_path, monkeypatch, copy_fallback):
+    real_digest = hashlib.file_digest
+    verified = []
+    def digest(file, algorithm):
+        if algorithm == 'sha256':
+            verified.append(Path(file.name))
+        return real_digest(file, algorithm)
+    monkeypatch.setattr(hashlib, 'file_digest', digest)
+    real_open = Path.open
+    modes = []
+    def track_open(path, mode='r', *args, **kwargs):
+        if path.name == 'copied.mzML':
+            modes.append(mode)
+        return real_open(path, mode, *args, **kwargs)
+    monkeypatch.setattr(Path, 'open', track_open)
+    output = write_mzml(synthetic, tmp_path/'copied.mzML')
+    assert modes == ['xb', 'rb']  # Copy through the reservation; only the readback reopens.
+    source, copied = verified
+    assert copied == output and source.match('.kmzconvert-*.tmp') and not source.exists()
+    assert check_index(output)['checksum_valid']
+
+
+@pytest.mark.parametrize('make_error', [lambda: OSError(errno.EIO, 'Rename acknowledgement failed'), KeyboardInterrupt])
+def test_error_after_rename_preserves_complete_output(synthetic, tmp_path, monkeypatch, unsupported_link, make_error):
+    error = make_error()
+    real_replace = os.replace
+    def replace(source, destination):
+        real_replace(source, destination)
+        raise error
+    monkeypatch.setattr(os, 'replace', replace)
+    output = tmp_path/'complete.mzML'
+    with pytest.raises(type(error)) as caught:
+        write_mzml(synthetic, output)
+    assert caught.value is error and error.__notes__ == [f'Final output is complete at {output}.']
+    assert check_index(output)['checksum_valid']
+    assert not list(tmp_path.glob('.kmzconvert-*.tmp'))
+
+
+def test_vanished_temporary_is_not_reported_complete(synthetic, tmp_path, monkeypatch, unsupported_link):
+    def replace(source, destination):
+        source.unlink()
+        raise FileNotFoundError(errno.ENOENT, 'No such file or directory')
+    monkeypatch.setattr(os, 'replace', replace)
+    output = tmp_path/'lost.mzML'
+    with pytest.raises(FileNotFoundError) as caught:
+        write_mzml(synthetic, output)
+    assert not getattr(caught.value, '__notes__', [])
+    assert output.stat().st_size == 0  # Only the reservation; nothing claims it is the output.
 
 
 @pytest.mark.parametrize('symlink', [False, True])
@@ -86,7 +166,7 @@ def test_existing_destination_is_refused_before_conversion(synthetic, tmp_path, 
 
 @pytest.mark.parametrize('failure', ['copy', 'short', 'corrupt', 'fsync', 'readback'])
 def test_fallback_failures_remove_partial_output_and_retain_completed_temp(
-        synthetic, tmp_path, monkeypatch, unsupported_link, failure):
+        synthetic, tmp_path, monkeypatch, copy_fallback, failure):
     output = tmp_path/'failed.mzML'
     if failure in {'copy', 'short', 'corrupt'}:
         def bad_copy(source, target, **kwargs):
@@ -120,7 +200,7 @@ def test_fallback_failures_remove_partial_output_and_retain_completed_temp(
     assert any(str(retained) in note for note in caught.value.__notes__)
 
 
-def test_unsupported_final_fsync_is_allowed(synthetic, tmp_path, monkeypatch, unsupported_link):
+def test_unsupported_final_fsync_is_allowed(synthetic, tmp_path, monkeypatch, copy_fallback):
     real_fsync = os.fsync
     calls = []
     def fsync(fd):
@@ -176,7 +256,42 @@ def test_cli_identifies_retained_completed_temp(synthetic, tmp_path, monkeypatch
     assert 'Completed temporary output retained' in stderr and 'Traceback' not in stderr
 
 
-def test_failed_partial_cleanup_is_reported(synthetic, tmp_path, monkeypatch, unsupported_link):
+def test_cli_prints_publication_notes_on_cancel(synthetic, tmp_path, monkeypatch, capsys, unsupported_link):
+    synthetic.nominal_window_overhangs = {}
+    synthetic.calibration_resolutions = []
+    synthetic.close = lambda: None
+    monkeypatch.setattr('kmzconvert.cli.WiffReader', lambda _: synthetic)
+    real_replace = os.replace
+    def interrupt(source, destination):
+        real_replace(source, destination)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(os, 'replace', interrupt)
+    output = tmp_path/'complete.mzML'
+    assert main(['source.wiff', '-o', str(output)]) == 130
+    stderr = capsys.readouterr().err
+    assert 'kmzconvert: cancelled' in stderr and f'Final output is complete at {output}.' in stderr
+    assert 'retained' not in stderr and check_index(output)['checksum_valid']
+
+
+@pytest.mark.parametrize('removed', [False, True])
+def test_cleanup_error_notes_identify_surviving_files(synthetic, tmp_path, monkeypatch, removed):
+    real_unlink = Path.unlink
+    def fail(path, **kwargs):
+        if removed:
+            real_unlink(path, **kwargs)
+        raise OSError(errno.EIO, 'Temporary cleanup failed')
+    monkeypatch.setattr(Path, 'unlink', fail)
+    output = tmp_path/'complete.mzML'
+    with pytest.raises(OSError, match='Temporary cleanup failed') as caught:
+        write_mzml(synthetic, output)
+    temps = list(tmp_path.glob('.kmzconvert-*.tmp'))
+    assert len(temps) == (0 if removed else 1)
+    assert caught.value.__notes__ == [f'Final output is complete at {output}.',
+                                     *(f'Completed temporary output retained at {p}.' for p in temps)]
+    assert check_index(output)['checksum_valid']
+
+
+def test_failed_partial_cleanup_is_reported(synthetic, tmp_path, monkeypatch, copy_fallback):
     output = tmp_path/'failed.mzML'
     real_unlink = Path.unlink
     def fail_copy(source, target, **kwargs):

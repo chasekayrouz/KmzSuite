@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from kmzviewer.extract import MzRange, describe_targets, parse_targets
-from kmzviewer.dad import WavelengthBand, WavelengthExtraction
+from kmzviewer.dad import IsoabsorbanceExtraction, WavelengthBand, WavelengthExtraction
 
 
 class Ms2FilesDialog(QDialog):
@@ -259,10 +259,10 @@ class BpcDialog(QDialog):
 
 
 class WavelengthDialog(QDialog):
-    def __init__(self, files, parent=None, *, total=False, selected_file_ids=None):
+    def __init__(self, files, parent=None, *, mode="ewc", selected_file_ids=None):
         super().__init__(parent)
-        self.total = total
-        self.setWindowTitle('Extract TWC' if total else 'Extract EWC')
+        self.mode = mode
+        self.setWindowTitle({'twc': 'Extract TWC', 'ewc': 'Extract EWC', 'iso': 'Extract isoabsorbance plot'}[mode])
         self.setMinimumWidth(460)
         self.wavelength = QLineEdit('254')
         self.wavelength.setPlaceholderText('254, 280')
@@ -282,9 +282,10 @@ class WavelengthDialog(QDialog):
         self.reference.toggled.connect(self.reference_wavelength.setEnabled)
         self.reference.toggled.connect(self.reference_bandwidth.setEnabled)
         form = QFormLayout()
-        if not total:
+        if mode == 'ewc':
             form.addRow('Wavelength(s)', self.wavelength)
             form.addRow('Full bandwidth', self.bandwidth)
+        if mode != 'twc':
             form.addRow(self.reference)
             form.addRow('Reference wavelength', self.reference_wavelength)
             form.addRow('Reference full bandwidth', self.reference_bandwidth)
@@ -302,7 +303,11 @@ class WavelengthDialog(QDialog):
         file_buttons.addWidget(all_button)
         file_buttons.addWidget(none_button)
         file_buttons.addStretch()
-        note = QLabel('Sum absorbance over all acquired wavelengths.' if total else
+        note = QLabel('Sum absorbance over all acquired wavelengths.' if mode == 'twc' else
+                      "Absorbance at every acquired wavelength and time, one map per file, in signed native mAU. "
+                      "The optional reference subtracts each scan's mean absorbance in the reference band from all its "
+                      "wavelengths. Band edges are inclusive; no interpolation, smoothing or baseline correction."
+                      if mode == 'iso' else
                       'Mean absorbance within wavelength ± half bandwidth, minus the optional reference mean. '
                       'Separate wavelengths with commas. Band edges are inclusive; no interpolation. '
                       'Zero bandwidth requires an exact acquired wavelength.')
@@ -326,9 +331,11 @@ class WavelengthDialog(QDialog):
     _check_files = ExtractDialog._check_files
 
     def settings(self):
-        if self.total:
+        if self.mode == 'twc':
             return [WavelengthExtraction()]
         reference = WavelengthBand(self.reference_wavelength.value(), self.reference_bandwidth.value()) if self.reference.isChecked() else None
+        if self.mode == 'iso':
+            return [IsoabsorbanceExtraction(reference)]
         try:
             wavelengths = list(dict.fromkeys(float(x.strip()) for x in self.wavelength.text().split(',')))
         except ValueError:

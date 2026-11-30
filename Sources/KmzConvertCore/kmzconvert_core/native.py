@@ -27,6 +27,7 @@ import numpy as np
 from kmzcore.qualified import qualified
 from kmzcore.sparse_profile import FAMILY, TRIGGER_UNITS, Regions, candidate_regions, rescue_selection as _python_rescue
 
+from .agilent import AgilentReader
 from .binary import FormatError, decode_tokens as _python_decode, scan_metadata as _python_metadata
 from .reader import WiffReader
 
@@ -54,7 +55,7 @@ class NativeWiffReader(WiffReader):
 
 
 def applies(reader):
-    """Only the converter's reader is accelerated; validators and adapters keep the reference."""
+    """Only the converter's WIFF reader uses the fused kernels and writer templates."""
     return isinstance(reader, NativeWiffReader)
 
 
@@ -135,8 +136,8 @@ def _guarded(reader, scan, kernel, arguments):
 def reader_arrays(reader, scan, correction=None):
     """Framed ``reader.arrays(scan)``, then ``correction.correct`` of its m/z when given.
 
-    Production readers decode, measure, frame and correct natively in one call
-    and keep the reader's guards (``check_measured``).
+    The converter's WIFF reader decodes, measures, frames and corrects natively in
+    one call and keeps the reader's guards (``check_measured``).
     """
     arguments = _block(reader, scan, correction)
     tail = None if arguments is None else _guarded(reader, scan, _native.profile_spectrum, arguments)
@@ -179,8 +180,9 @@ def encode_spectrum(reader, scan, correction=None, selection=None, sparse=False)
 
 
 def workers(reader):
-    """Production readers convert spectra on worker threads (native/zlib work releases the GIL)."""
-    return min(16, os.process_cpu_count() or 1) if applies(reader) else 0
+    """The converter's WIFF and Agilent readers convert spectra on worker threads;
+    their native decoders and zlib release the GIL."""
+    return min(16, os.process_cpu_count() or 1) if isinstance(reader, (NativeWiffReader, AgilentReader)) else 0
 
 
 class _Interrupts:

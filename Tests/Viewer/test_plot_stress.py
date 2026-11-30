@@ -130,8 +130,9 @@ def test_spectrum_normalization_labels_native_hover_and_cache(qapp, monkeypatch,
         panel.readout.connect(reads.append)
         panel._moved(panel.plot.getViewBox().mapViewToScene(QPointF(x[1], 100.)))
         assert reads and ("200 mAU" if kind == "dad" else "200 counts") in reads[-1]
-        assert panel._label_items
-        if kind != "dad":
+        if kind == "dad":
+            assert not panel._label_items
+        else:
             item = next(item for item in panel._label_items if item.msms_target[1] == x[1])
             target = item.msms_target
             pos = item.textItem.mapToScene(item.textItem.boundingRect().center())

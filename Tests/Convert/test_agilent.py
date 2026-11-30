@@ -1,16 +1,18 @@
 """Agilent MassHunter .d reader, decoders and CLI on synthetic bundles (no vendor data)."""
 import json
 import struct
+import threading
 
 import numpy as np
 import pytest
 from pyteomics import mzml
 
 from kmzconvert.cli import main
-from kmzconvert_core import agilent
+from kmzconvert_core import agilent, native
 from kmzconvert_core.agilent import AgilentReader, Calibration, decode_profile, lzf_decompress, rle_decode
 from kmzconvert_core.binary import FormatError
 from kmzconvert_core.formats import AGILENT, WIFF, detect
+from kmzconvert_core.writer import write_mzml
 
 XSD = """<?xml version="1.0" encoding="utf-8"?>
 <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
@@ -95,7 +97,7 @@ def rle_block(x0, dx, y):
 
 
 def make_bundle(root, name="Run.d", *, encoding="lzf", device="QTOF", per_scan_cal=False, tamper=None, extra=(),
-                cal_offsets=None, levels=(1, 2, 1), centroid=False, chrom_scale=None):
+                cal_offsets=None, levels=(1, 2, 1), centroid=False, chrom_scale=None, cycles=1):
     """A synthetic bundle; ``centroid`` stores only MSPeak.bin centroids (empty MSProfile.bin) and
     ``chrom_scale`` adds a ChromScaleFactor record field of that type, declared xs:double."""
     bundle = root / name
@@ -111,6 +113,7 @@ def make_bundle(root, name="Run.d", *, encoding="lzf", device="QTOF", per_scan_c
     peak = bytearray(struct.pack("<I", 259) + bytes(64))
     records, cal = [], default_cal()
     scans = [s for s, keep in zip(scans, levels) if keep] if levels != (1, 2, 1) else scans
+    scans = [(sid + 3 * cycle, rt + cycle, *rest) for cycle in range(cycles) for sid, rt, *rest in scans]
     for index, (sid, rt, level, kind, polarity, ce, precursor, charge, peaks) in enumerate(scans):
         y = np.zeros(points, dtype=np.int64)
         for k, v in peaks.items():
@@ -166,7 +169,7 @@ def make_bundle(root, name="Run.d", *, encoding="lzf", device="QTOF", per_scan_c
         f'<Values>{values}</Values></Step></DefaultCalibration></DefaultCalibrations></DefaultMassCalibration>')
     if per_scan_cal:
         rows = b"".join(struct.pack("<i10d", 10, TRADITIONAL[0] * (1 + 1e-6 * i), TRADITIONAL[1], *POLYNOMIAL, 0, 0, 0, 0)
-                        for i in range(3))
+                        for i in range(len(scans)))
         (acq / "MSMassCal.bin").write_bytes(struct.pack("<I", 260) + bytes(64) + struct.pack("<I", 1) + rows)
     for item in extra:
         (acq / item).write_bytes(b"")
@@ -229,6 +232,74 @@ def test_reader_decodes_calibrates_and_guards_both_encodings(tmp_path, monkeypat
     times, totals, levels = reader.tic_arrays()
     assert np.array_equal(times, [0.10, 0.11, 0.20]) and list(levels) == [1, 2, 1] and totals[0] == 43100
     reader.close()
+
+
+def test_agilent_worker_policy(tmp_path, monkeypatch):
+    with AgilentReader(make_bundle(tmp_path)) as reader:
+        monkeypatch.setattr(native.os, "process_cpu_count", lambda: 3)
+        assert native.workers(reader) == 3 and not native.applies(reader)
+        assert native.workers(object()) == 0
+
+
+@pytest.mark.parametrize("encoding", ["rle", "lzf", "centroid"])
+@pytest.mark.parametrize("extension", [True, False])
+def test_agilent_threaded_output_equals_serial(tmp_path, monkeypatch, encoding, extension):
+    if extension and agilent._agilent is None:
+        pytest.skip("Optional Agilent extension unavailable")
+    if not extension:
+        monkeypatch.setattr(agilent, "_agilent", None)
+    bundle = make_bundle(tmp_path, encoding=encoding, centroid=encoding == "centroid",
+                         per_scan_cal=True, cycles=3)
+    with AgilentReader(bundle) as reader:
+        monkeypatch.setattr(native, "workers", lambda _: 0)
+        serial = write_mzml(reader, tmp_path / "serial.mzML")
+        monkeypatch.setattr(native, "workers", lambda _: 2)
+        threaded = write_mzml(reader, tmp_path / "threaded.mzML")
+        assert threaded.read_bytes() == serial.read_bytes()
+
+
+def test_agilent_worker_errors_follow_scan_order(tmp_path, monkeypatch):
+    def tamper(sid, record):
+        if sid in (12, 13):
+            record["TIC"] += 1
+    bundle = make_bundle(tmp_path, cycles=3, tamper=tamper)
+    output = tmp_path / "failed.mzML"
+    with AgilentReader(bundle) as reader:
+        monkeypatch.setattr(native, "workers", lambda _: 0)
+        with pytest.raises(FormatError, match="TIC: scanId=12") as serial:
+            write_mzml(reader, output)
+        later_failed = threading.Event()
+        arrays = reader.arrays
+        def decode(scan):
+            if scan.scan_id == 12:
+                assert later_failed.wait(5)
+            try:
+                return arrays(scan)
+            except FormatError:
+                if scan.scan_id == 13:
+                    later_failed.set()
+                raise
+        monkeypatch.setattr(reader, "arrays", decode)
+        monkeypatch.setattr(native, "workers", lambda _: 2)
+        with pytest.raises(FormatError) as threaded:
+            write_mzml(reader, output)
+        assert str(threaded.value) == str(serial.value) and later_failed.is_set()
+        assert not any(t.name.startswith("kmzconvert") for t in threading.enumerate())
+    assert not output.exists() and not list(tmp_path.glob(".kmzconvert-*.tmp"))
+
+
+def test_agilent_progress_interrupt_joins_workers(tmp_path, monkeypatch):
+    monkeypatch.setattr(native, "workers", lambda _: 2)
+    def interrupt(done, total):
+        assert done == 1 and total == 9
+        assert any(t.name.startswith("kmzconvert") for t in threading.enumerate())
+        raise KeyboardInterrupt
+    output = tmp_path / "cancelled.mzML"
+    with AgilentReader(make_bundle(tmp_path, cycles=3)) as reader:
+        with pytest.raises(KeyboardInterrupt):
+            write_mzml(reader, output, interrupt)
+        assert not any(t.name.startswith("kmzconvert") for t in threading.enumerate())
+    assert not output.exists() and not list(tmp_path.glob(".kmzconvert-*.tmp"))
 
 
 def test_per_scan_calibration_is_used_for_mz_and_default_for_base_peak_guard(tmp_path):
@@ -443,7 +514,6 @@ def test_calibration_cache_is_keyed_by_calibration_id(tmp_path):
 
 
 def test_ms1_only_output_declares_only_ms1_and_writer_refuses_unqualified_modes(tmp_path):
-    from kmzconvert_core.writer import write_mzml
     bundle = make_bundle(tmp_path, levels=(1, 0, 1))
     reader = AgilentReader(bundle)
     output = write_mzml(reader, tmp_path / "ms1.mzML")

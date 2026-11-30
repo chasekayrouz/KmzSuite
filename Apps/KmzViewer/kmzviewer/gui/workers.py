@@ -15,7 +15,7 @@ from kmzviewer.mz_filter import extract_filtered_values
 from kmzviewer.mzml_index import load_ms1
 from kmzviewer.profile_rendering import zero_baseline_curve
 from kmzviewer.spectra import ArrayCache, SpectrumReader, read_arrays
-from kmzviewer.dad import extract_wavelengths
+from kmzviewer.dad import IsoabsorbanceExtraction, extract_isoabsorbance, extract_wavelengths
 
 
 class IndexWorker(QObject):
@@ -69,6 +69,13 @@ class IndexWorker(QObject):
             self.finished.emit()
 
 
+def extract_optical_job(job, **options):
+    settings, ids = job['wavelengths'], job['trace_ids']
+    if isinstance(settings[0], IsoabsorbanceExtraction):
+        return [extract_isoabsorbance(job['path'], job['scans'], settings[0], ids[0], job['color'], **options)]
+    return extract_wavelengths(job['path'], job['scans'], settings, ids, job['color'], **options)
+
+
 class ExtractWorker(QObject):
     progress = Signal(int, int, str)
     succeeded = Signal(object)
@@ -109,8 +116,7 @@ class ExtractWorker(QObject):
                     traces = [extract_bpc(job['path'], job['scans'], job['polarity'], job['trace_ids'][0], job['colors'][0],
                                           cache=self._cache, on_progress=on_progress, is_cancelled=self._cancel.is_set)]
                 elif 'wavelengths' in job:
-                    traces = extract_wavelengths(job['path'], job['scans'], job['wavelengths'], job['trace_ids'], job['color'],
-                                                cache=self._cache, on_progress=on_progress, is_cancelled=self._cancel.is_set)
+                    traces = extract_optical_job(job, cache=self._cache, on_progress=on_progress, is_cancelled=self._cancel.is_set)
                 else:
                     traces = extract_eics(
                         job["path"], job["scans"], target, job["polarity"], job["merge"],

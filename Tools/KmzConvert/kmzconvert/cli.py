@@ -87,8 +87,7 @@ def main(argv=None):
         correction = None
         if references:
             print(WARNING, file=sys.stderr, flush=True)
-            # Refuse existing outputs before potentially expensive estimation;
-            # the writer also enforces race-safe no-clobber publication.
+            # Refuse existing outputs before estimation. The writer claims the name at publication.
             if output.exists() or output.is_symlink():
                 raise FileExistsError(f"Refusing to overwrite {output}")
             correction = estimate_mass_correction(reader, references, log=lambda text: print(text, file=sys.stderr, flush=True))
@@ -105,8 +104,10 @@ def main(argv=None):
         dad_summary = f", {len(reader.dad)} DAD spectra" if getattr(reader, 'dad', None) is not None else ''
         print(f"Wrote {destination} ({len(reader.scans)} spectra{dad_summary}, {time.monotonic()-started:.1f} s)")
         return 0
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as e:
         print("\nkmzconvert: cancelled", file=sys.stderr)
+        for note in getattr(e, "__notes__", ()):
+            print(f"kmzconvert: {note}", file=sys.stderr)
         return 130
     except (FormatError, OSError, ValueError, KeyError) as e:
         print(f"kmzconvert: {e}", file=sys.stderr)

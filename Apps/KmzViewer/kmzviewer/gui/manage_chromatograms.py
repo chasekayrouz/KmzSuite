@@ -130,7 +130,8 @@ class ManageChromatogramsDialog(QDialog):
     def _populate(self):
         families = {}
         names = {"tic": "TIC — Total ion", "bpc": "BPC — Base peak", "eic": "EIC — Extracted ion",
-                 "twc": "TWC — Total wavelength", "ewc": "EWC — Extracted wavelength"}
+                 "twc": "TWC — Total wavelength", "ewc": "EWC — Extracted wavelength",
+                 "iso": "Isoabsorbance"}
         for key, rows in self.session.trace_groups():
             first = rows[0][1]
             if first.kind not in families:
@@ -150,7 +151,7 @@ class ManageChromatogramsDialog(QDialog):
                 leaf = QTreeWidgetItem(group, [loaded.name + suffix, "", "Visible" if trace.visible else "Hidden", ms1, dad])
                 for column, detector in ((3, "MS1"), (4, "DAD")):
                     leaf.setToolTip(column, f"{detector} spectrum eye for {loaded.name}; shared by every trace from this file."
-                                    + (" Extract a wavelength chromatogram to enable DAD spectra." if column == 4 and dad == "Unavailable" else ""))
+                                    + (" Extract a wavelength chromatogram or an isoabsorbance plot to enable DAD spectra." if column == 4 and dad == "Unavailable" else ""))
                 leaf.setFlags(leaf.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                 leaf.setCheckState(0, Qt.CheckState.Unchecked)
                 leaf.setData(0, Qt.ItemDataRole.UserRole, trace.trace_id)

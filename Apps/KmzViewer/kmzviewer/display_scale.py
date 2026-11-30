@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from kmzcore.ranges import finite_values, padded_y
+
 
 def visible_signal(x, y, xmin, xmax, *, sticks=False):
     """Include line intersections at the window edges, never bridge NaN gaps.
@@ -24,6 +26,15 @@ def visible_signal(x, y, xmin, xmax, *, sticks=False):
                 weight = (edge - x[i]) / (x[i + 1] - x[i])
                 parts.append(y[i] * (1 - weight) + y[i + 1] * weight)
     return np.concatenate(parts)
+
+
+def display_bounds(values, *, relative):
+    """Pad visible values; percent displays include zero and show 0–100 when nothing nonzero is visible."""
+    values = np.asarray(values)
+    if relative:
+        finite = finite_values(values)
+        values = np.r_[0., finite] if np.any(finite) else np.array([0., 100.])
+    return padded_y(values)
 
 
 def peak_reference(visible):

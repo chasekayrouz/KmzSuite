@@ -37,10 +37,10 @@ from kmzviewer.gui.dialogs import BpcDialog, ExportDialog, ExtractDialog, Ms2Fil
 from kmzviewer.gui.mz_filter import MzFilterBar
 from kmzviewer.gui.manage_chromatograms import ManageChromatogramsDialog
 from kmzviewer.mz_filter import FilterCache, mz_range, range_label
-from kmzviewer.dad import extract_wavelengths
 from kmzviewer.gui.navigator import DataNavigator
 from kmzviewer.gui.plots import ChromatogramPanel, SpectrumPanel
-from kmzviewer.gui.workers import ExtractWorker, FilterWorker, IndexWorker, SpectrumWorker, plan_bpc_jobs, plan_jobs
+from kmzviewer.gui.workers import (ExtractWorker, FilterWorker, IndexWorker, SpectrumWorker,
+                                   extract_optical_job, plan_bpc_jobs, plan_jobs)
 from kmzviewer.model import Session
 from kmzviewer.comparison import SpectrumFrame, match_scan
 from kmzviewer.gui.spectrum_visibility import SpectrumEye
@@ -81,6 +81,9 @@ def _mzml_paths(event) -> list[str]:
         if local.lower().endswith(".mzml"):
             paths.append(local)
     return paths
+
+
+MAP_SVG_MESSAGE = "Isoabsorbance plots are not exported to SVG, which holds only editable vector shapes."
 
 
 class MainWindow(QMainWindow):
@@ -238,9 +241,11 @@ class MainWindow(QMainWindow):
         self.manage_chromatograms_action = QAction("Remove/Show/Hide…", self)
         self.manage_chromatograms_action.triggered.connect(self.open_manage_chromatograms)
         self.twc_action = QAction('Extract TWC…', self)
-        self.twc_action.triggered.connect(lambda: self.open_wavelength_dialog(total=True))
+        self.twc_action.triggered.connect(lambda: self.open_wavelength_dialog(mode='twc'))
         self.ewc_action = QAction('Extract EWC…', self)
-        self.ewc_action.triggered.connect(lambda: self.open_wavelength_dialog(total=False))
+        self.ewc_action.triggered.connect(lambda: self.open_wavelength_dialog(mode='ewc'))
+        self.iso_action = QAction('Extract isoabsorbance plot…', self)
+        self.iso_action.triggered.connect(lambda: self.open_wavelength_dialog(mode='iso'))
 
         self.walk_action = QAction("Walk", self)
         self.walk_action.setCheckable(True)
@@ -262,14 +267,15 @@ class MainWindow(QMainWindow):
 
         self.full_action = QAction("Full view", self)
         self.full_action.setShortcuts([QKeySequence("Ctrl+F"), QKeySequence("Ctrl+0")])
-        self.full_action.setToolTip("Show the full retention-time range of the chromatograms.")
+        self.full_action.setToolTip("Show the full retention-time range of the chromatograms and the full wavelength range of isoabsorbance plots.")
         self.full_action.triggered.connect(self.plots.reset_view)
 
         self.autoscale_action = QAction("Autoscale Y", self)
         self.autoscale_action.setCheckable(True)
         self.autoscale_action.setChecked(True)
         self.autoscale_action.setToolTip(
-            "When on, Y is refit to the points inside the visible retention-time window after every X change."
+            "When on, Y is refit to the points inside the visible retention-time window after every X change. "
+            "Isoabsorbance colors likewise refit to the time and wavelength ranges in view."
         )
         self.autoscale_action.toggled.connect(self.plots.set_autoscale_y)
 
@@ -277,7 +283,8 @@ class MainWindow(QMainWindow):
         self.match_action.setCheckable(True)
         self.match_action.setChecked(False)
         self.match_action.setToolTip(
-            "When on, share absolute Y scales within each unit. When off, Overlay scales each trace's visible peak to 100%."
+            "When on, share absolute Y scales within each unit and one color scale across isoabsorbance plots. "
+            "When off, Overlay scales each trace's visible peak to 100% and each isoabsorbance plot has its own color scale."
         )
         self.match_action.toggled.connect(self.plots.set_match_y)
 
@@ -328,6 +335,7 @@ class MainWindow(QMainWindow):
         chrom_menu.addAction(self.bpc_action)
         chrom_menu.addAction(self.twc_action)
         chrom_menu.addAction(self.ewc_action)
+        chrom_menu.addAction(self.iso_action)
         chrom_menu.addSeparator()
         chrom_menu.addAction(self.manage_chromatograms_action)
 
@@ -369,6 +377,7 @@ class MainWindow(QMainWindow):
                 wavelength_menu = QMenu(wavelength_button)
                 wavelength_menu.addAction(self.twc_action)
                 wavelength_menu.addAction(self.ewc_action)
+                wavelength_menu.addAction(self.iso_action)
                 wavelength_button.setMenu(wavelength_menu)
                 toolbar.addWidget(wavelength_button)
             if action is self.open_action:
@@ -613,6 +622,7 @@ class MainWindow(QMainWindow):
 
     def _on_extracted(self, results) -> None:
         count = 0
+        map_count = 0
         for file_id, traces in results:
             loaded = self.session.files.get(file_id)
             if loaded is None:
@@ -629,11 +639,15 @@ class MainWindow(QMainWindow):
                     if len(loaded.scans):
                         self.spectrum_file_ids.add(file_id)
                 self._invalidate_comparison()
+            map_count += sum(trace.is_map for trace in traces)
             count += len(traces)
         self._filter_refresh_pending = self._mz_range is not None
         self._refresh_all()
         self._queue_comparison()
-        self.statusBar().showMessage(self._cache_message(f"Added {count} chromatograms."))
+        noun = "chromatograms"
+        if map_count:
+            noun = "isoabsorbance plot" if map_count == 1 else "isoabsorbance plots"
+        self.statusBar().showMessage(self._cache_message(f"Added {count} {noun}."))
 
     def _display_trace(self, trace):
         if self._mz_range is None or trace.optical:
@@ -688,7 +702,7 @@ class MainWindow(QMainWindow):
         self._filter_running = False
         self.mz_filter.start.setText(str(bounds.lower))
         self.mz_filter.stop.setText(str(bounds.upper))
-        self.mz_filter.status.setText(f"Active: {range_label(bounds)} (inclusive). Wavelength traces and spectra are unchanged."
+        self.mz_filter.status.setText(f"Active: {range_label(bounds)} (inclusive). Wavelength traces, isoabsorbance plots and spectra are unchanged."
                                       + (" Reused cached results." if cached else ""))
         self._refresh_all()
         self.statusBar().showMessage(self._cache_message("Applied m/z filter.") if not cached else "Applied cached m/z filter.")
@@ -715,11 +729,11 @@ class MainWindow(QMainWindow):
         for tid in trace_ids:
             self._filter_values.pop(tid, None)
 
-    def open_wavelength_dialog(self, *, total=False, file_ids=None):
+    def open_wavelength_dialog(self, *, mode="ewc", file_ids=None):
         if self._busy or not self.session.files:
             return
         dialog = WavelengthDialog([(f.file_id, f.name) for f in self.session.files.values()], self,
-                                  total=total, selected_file_ids=file_ids or self._selected_file_ids() or None)
+                                  mode=mode, selected_file_ids=file_ids or self._selected_file_ids() or None)
         if dialog.exec():
             self.extract_wavelength_request(dialog.settings(), dialog.checked_file_ids())
         dialog.deleteLater()
@@ -752,8 +766,7 @@ class MainWindow(QMainWindow):
         jobs, missing = self._wavelength_jobs(settings, file_ids)
         if missing:
             raise ValueError('No usable DAD spectra: ' + ', '.join(missing))
-        results = [(job['file_id'], extract_wavelengths(job['path'], job['scans'], settings, job['trace_ids'], job['color'],
-                                                       cache=self._array_cache)) for job in jobs]
+        results = [(job['file_id'], extract_optical_job(job, cache=self._array_cache)) for job in jobs]
         self._on_extracted(results)
 
     def _select_initial_ms_polarity(self, loaded):
@@ -766,22 +779,27 @@ class MainWindow(QMainWindow):
         if not self._filter_complete():
             QMessageBox.information(self, "Export SVG", "Apply or clear the m/z filter before exporting newly added traces.")
             return
+        has_maps = any(trace.is_map for _, trace in self.session.ordered_traces())
         if single:
             found = None if self.active_trace_id is None else self.session.find_trace(self.active_trace_id)
             if found is None:
                 QMessageBox.information(self, "Export SVG", "Select a chromatogram first.")
                 return
             loaded, trace = found
+            if trace.is_map:
+                QMessageBox.information(self, "Export SVG", MAP_SVG_MESSAGE + " Select a chromatogram first.")
+                return
             trace = self._display_trace(trace)
             rows = [(trace.trace_id, f"{loaded.name} — {trace.label}", True)]
         else:
             rows = [
                 (trace.trace_id, f"{loaded.name} — {trace.label}", trace.visible)
                 for loaded, original in self.session.ordered_traces(visible_only=False)
-                if (trace := self._display_trace(original)) is not None
+                if not original.is_map and (trace := self._display_trace(original)) is not None
             ]
         if not rows:
-            QMessageBox.information(self, "Export SVG", "Open an mzML file first.")
+            QMessageBox.information(self, "Export SVG", MAP_SVG_MESSAGE + " Extract a chromatogram to export."
+                                    if has_maps else "Open an mzML file first.")
             return
         current = self.plots.current_x_range() or self.plots.data_x_range() or (0.0, 1.0)
         data = {}
@@ -791,19 +809,18 @@ class MainWindow(QMainWindow):
             data[trace_id] = ExportTrace(loaded.name, trace.label, trace.color, trace.rt, trace.y, trace.unit,
                 mz_filter=(self._mz_range.lower, self._mz_range.upper) if self._mz_range and not trace.optical else None)
         default_path = self._last_input_path.with_suffix(".svg") if self._last_input_path else Path("chromatograms.svg")
-        dialog = ExportDialog(rows, current, trace_data=data, single_trace=single,
+        dialog = ExportDialog(rows, current, trace_data=data, single_trace=single, has_maps=has_maps,
                               default_path=default_path, parent=self)
         dialog.exec()
         if dialog.saved_path:
             self.statusBar().showMessage(f"Exported {dialog.saved_path}")
 
     def export_trace_ids(self, trace_ids: list[int], path: str, options: ExportOptions) -> None:
+        selected = [found for tid in trace_ids if (found := self.session.find_trace(tid)) is not None]
+        if any(trace.is_map for _, trace in selected):
+            raise ValueError(MAP_SVG_MESSAGE)
         rows = []
-        for trace_id in trace_ids:
-            found = self.session.find_trace(trace_id)
-            if found is None:
-                continue
-            loaded, trace = found
+        for loaded, trace in selected:
             trace = self._display_trace(trace)
             if trace is None:
                 raise ValueError("Apply or clear the m/z filter before exporting newly added traces.")
@@ -1216,7 +1233,7 @@ class MainWindow(QMainWindow):
         self._inflight_comparison = self._queued_comparison = None
         self._requested_comparison_key = None
         self.spectrum.clear_scan("Double-click a chromatogram to inspect an MS1 scan.")
-        self.dad_spectrum.clear_scan('Extract a wavelength chromatogram to inspect DAD spectra.')
+        self.dad_spectrum.clear_scan('Extract a wavelength chromatogram or an isoabsorbance plot to inspect DAD spectra.')
 
     def _active_file_id(self) -> int | None:
         current = self.tree.currentItem()
@@ -1244,7 +1261,8 @@ class MainWindow(QMainWindow):
         for loaded, original in self.session.ordered_traces(visible_only=True):
             trace = self._display_trace(original)
             if trace is not None:
-                rows.append((trace.trace_id, f"{loaded.name}    {trace.label}", trace.color, trace.rt, trace.y))
+                rows.append((trace.trace_id, f"{loaded.name}    {trace.label}", trace.color, trace.rt,
+                             trace.grid if trace.is_map else trace.y))
                 units[trace.trace_id] = trace.unit
         self.plots.set_traces(rows, units=units)
         self.plots.set_emphasized(self.session.emphasized)
@@ -1479,8 +1497,8 @@ class MainWindow(QMainWindow):
         extract.setEnabled(bool(file_ids) and not self._busy)
         bpc = menu.addAction("Extract BPC…", lambda: self.open_bpc_dialog(file_ids=file_ids))
         bpc.setEnabled(bool(file_ids) and not self._busy)
-        for title, total in (('Extract TWC…', True), ('Extract EWC…', False)):
-            action = menu.addAction(title, lambda total=total: self.open_wavelength_dialog(total=total, file_ids=file_ids))
+        for source, mode in ((self.twc_action, 'twc'), (self.ewc_action, 'ewc'), (self.iso_action, 'iso')):
+            action = menu.addAction(source.text(), lambda checked=False, mode=mode: self.open_wavelength_dialog(mode=mode, file_ids=file_ids))
             action.setEnabled(bool(file_ids) and not self._busy)
         for title, callback in (
             ("Show only selected", lambda: self.set_trace_visibility(trace_ids, only=True)),
@@ -1609,6 +1627,7 @@ class MainWindow(QMainWindow):
         self.manage_chromatograms_button.setEnabled(self.manage_chromatograms_action.isEnabled())
         self.twc_action.setEnabled(has_files and not self._busy)
         self.ewc_action.setEnabled(has_files and not self._busy)
+        self.iso_action.setEnabled(has_files and not self._busy)
         self.dad_dock.toggleViewAction().setEnabled(bool(self._dad_enabled))
         self.export_action.setEnabled(has_files and not self._busy and self._filter_complete())
         self.export_current_action.setEnabled(self.active_trace_id is not None and not self._busy and self._filter_complete())

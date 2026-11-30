@@ -21,9 +21,12 @@ from kmzcore.theme import ACCENT, INK, PAPER, configure_plots
 from kmzcore.trace_style import fill_rgba, line_style
 
 from kmzviewer.gui.axes import GridAxis
+from kmzviewer.model import AbsorbanceGrid
+from kmzviewer.isoabsorbance import color_limits
+from kmzviewer.gui.isoabsorbance import AbsorbanceItem, MapWalkLine
 from kmzviewer.gui.curves import ChromatogramItem
 from kmzviewer.gui.ms1_spectra import SpectrumPanel
-from kmzviewer.display_scale import peak_reference, percent, visible_signal
+from kmzviewer.display_scale import display_bounds, peak_reference, percent, visible_signal
 
 configure_plots()
 
@@ -70,6 +73,7 @@ class PlotLabel(pg.TextItem):
         paper.setAlpha(224)
         super().__init__(color=INK, fill=paper)
         self.title = title
+        self.reserved_width = 0
         font = QFont(QApplication.font())
         font.setPointSize(9)
         self.setFont(font)
@@ -88,7 +92,7 @@ class PlotLabel(pg.TextItem):
         if view is None:
             return
         metrics = QFontMetricsF(self.textItem.font())
-        width = max(0, int(view.width()) - 10)
+        width = max(0, int(view.width() - self.reserved_width) - 10)
         self.setText(metrics.elidedText(self.title, Qt.TextElideMode.ElideMiddle, width))
         self.setVisible(width >= 20 and view.height() >= metrics.height() + 6)
 
@@ -100,6 +104,24 @@ class ChromatogramViewBox(pg.ViewBox):
         super().__init__(enableMenu=False)
         self._panel = weakref.ref(panel)
         self._scrub_trace = None
+        self.map_item = None
+
+    def wheelEvent(self, event, axis=None):
+        super().wheelEvent(event, 0 if self.map_item is not None and axis is None else axis)
+
+    def showAxRect(self, rect, **kwargs):  # noqa: N802
+        panel = self._panel()
+        if self.map_item is None or panel is None or panel._guard:
+            return super().showAxRect(rect, **kwargs)
+        # Fit the completed box once, after both native axes have propagated.
+        panel._guard = True
+        try:
+            super().showAxRect(rect, **kwargs)
+        finally:
+            panel._guard = False
+        x, y = self.viewRange()
+        panel._wave_range = tuple(y)
+        panel._x_changed(self, x)
 
     def mouseDragEvent(self, event, axis=None):  # noqa: N802
         panel = self._panel()
@@ -111,11 +133,16 @@ class ChromatogramViewBox(pg.ViewBox):
                 self._scrub_trace = hit[0] if hit is not None else None
             if self._scrub_trace is not None:
                 # Keep the source picked at drag start, even when overlay curves cross.
-                x = float(self.mapSceneToView(event.scenePos()).x())
-                panel.scan_requested.emit(self._scrub_trace, x)
+                point = self.mapSceneToView(event.scenePos())
+                if self.map_item is None:
+                    panel.scan_requested.emit(self._scrub_trace, point.x())
+                elif (cell := self.map_item.cell(point)) is not None:
+                    panel.scan_requested.emit(self._scrub_trace, self.map_item.rt[cell[0]])
             if event.isFinish():
                 self._scrub_trace = None
             return
+        if self.map_item is not None and axis is None and self.state['mouseMode'] == self.PanMode:
+            axis = 0
         super().mouseDragEvent(event, axis)
 
 
@@ -145,6 +172,10 @@ class ChromatogramPanel(QWidget):
         self._right_view = None
         self._rows: list = []
         self._series: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        self._maps: dict[int, AbsorbanceItem] = {}
+        self._wave_range = None
+        self._map_scales = {}
+        self._map_window = None
         self._labels: dict[int, str] = {}
         self._plot_for_trace: dict[int, pg.PlotItem] = {}
         self._walk_lines: list[pg.InfiniteLine] = []
@@ -185,8 +216,8 @@ class ChromatogramPanel(QWidget):
         self._mode = mode
         self._rebuild(keep_x=True)
 
-    def set_traces(self, rows: list[tuple[int, str, str, np.ndarray, np.ndarray]], *, units=None) -> None:
-        """rows are (trace_id, title, color, rt, y) for visible traces, in display order."""
+    def set_traces(self, rows: list[tuple[int, str, str, np.ndarray, np.ndarray | AbsorbanceGrid]], *, units=None) -> None:
+        """rows are (trace_id, title, color, rt, y or grid) for visible traces, in display order."""
         previous_rows = {row[0]: row for row in self._rows}
         new_units = units or {}
         units_changed = new_units != self._units
@@ -208,13 +239,18 @@ class ChromatogramPanel(QWidget):
                 self._reorder_traces(rows)
             return
         if (not units_changed and [row[0] for row in rows] == [row[0] for row in self._rows]
-                and all(row[3] is previous_rows[row[0]][3] for row in rows)):
+                and all(row[3] is previous_rows[row[0]][3] and
+                        (row[4] is previous_rows[row[0]][4] or
+                         (row[0] not in self._maps and not isinstance(row[4], AbsorbanceGrid))) for row in rows)):
             # A display filter replaces values/titles, not plot membership or
             # native RTs. Reuse panes, curves, cursors and the current X/manual Y.
             self._rows = rows
             self._references.clear()
             for tid, title, color, rt, values in rows:
-                self._remember(tid, title, rt, values, self._plot_for_trace[tid])
+                if tid not in self._maps:
+                    self._remember(tid, title, rt, values, self._plot_for_trace[tid])
+                else:
+                    self._labels[tid] = title
                 curve = self._curves.get(tid)
                 if curve is not None:
                     curve.setData(rt, values, fillLevel=fill_floor(rt, values))
@@ -236,7 +272,7 @@ class ChromatogramPanel(QWidget):
             self._settle_transforms()
             return
         previous = self.current_x_range() if self._plot_for_trace else None
-        manual_y = ({tid: self._trace_view(tid).viewRange()[1] for tid in self._plot_for_trace}
+        manual_y = ({tid: self._trace_view(tid).viewRange()[1] for tid in self._series}
                     if not self.autoscale_y else {})
         self._rows = rows
         if retain:
@@ -248,7 +284,7 @@ class ChromatogramPanel(QWidget):
         elif self._plot_for_trace:
             self.reset_view()
         for tid, limits in manual_y.items():
-            if tid in self._plot_for_trace:
+            if tid in self._series:
                 self._trace_view(tid).setYRange(*limits, padding=0)
 
     def _reorder_traces(self, rows) -> None:
@@ -261,7 +297,7 @@ class ChromatogramPanel(QWidget):
             self._rows = rows
             self._plot_for_trace = {row[0]: self._plot_for_trace[row[0]] for row in rows}
             self._curves = {row[0]: self._curves[row[0]] for row in rows if row[0] in self._curves}
-            if self._mode == "stacked":
+            if self._mode == "stacked" or self._maps:
                 plots = self._plots()
                 self._hover_lines = [hover_by_plot[plot] for plot in plots]
                 self._walk_lines = [walk_by_plot[plot] for plot in plots]
@@ -270,11 +306,12 @@ class ChromatogramPanel(QWidget):
                     self.view.ci.removeItem(plot)
                 with _one_layout_pass(self.view.ci.layout):
                     for i, plot in enumerate(plots):
-                        self.view.ci.addItem(plot, row=i, col=0)
+                        self._place_pane(plot, i)
                         plot.setLabel("bottom", "Retention time (min)" if i == len(plots) - 1 else "")
                 for plot in plots[1:]:
                     plot.setXLink(plots[0])
-            else:
+                self._link_maps()
+            if self._overlay_plot is not None:
                 legend = self._overlay_plot.legend
                 entries = {sample.trace_id: (sample, label) for sample, label in legend.items}
                 for i in range(legend.layout.count() - 1, -1, -1):
@@ -290,31 +327,30 @@ class ChromatogramPanel(QWidget):
 
     def set_active(self, trace_id: int | None) -> None:
         self._active_id = trace_id
-        if self._mode == "overlay":
-            if self._overlay_plot is not None:
-                pen = pg.mkPen(ACCENT, width=1.5) if trace_id in self._series else None
-                self._overlay_plot.getViewBox().setBorder(pen)
-            return
-        for candidate, plot in self._plot_for_trace.items():
-            pen = pg.mkPen(ACCENT, width=1.5) if candidate == trace_id else None
-            plot.getViewBox().setBorder(pen)
+        active = self._plot_for_trace.get(trace_id)
+        for plot in self._plots():
+            plot.getViewBox().setBorder(pg.mkPen(ACCENT, width=1.5) if plot is active else None)
 
     def set_autoscale_y(self, enabled: bool) -> None:
         self.autoscale_y = enabled
         self._apply_y_policy()
+        self._fit_maps()
 
     def set_match_y(self, enabled: bool) -> None:
+        if self.match_y == enabled:
+            return
         was_relative = self.relative_overlay
         self.match_y = enabled
         if was_relative != self.relative_overlay:
             self._rebuild(keep_x=True)
             self._fit_all_y()
-            return
-        self._apply_y_policy()
+        else:
+            self._apply_y_policy()
+        self._fit_maps(force=True)
 
     @property
     def relative_overlay(self):
-        return self.normalize_overlay and self._mode == "overlay" and not self.match_y
+        return self.normalize_overlay and self._overlay_plot is not None and not self.match_y
 
     def _display_y(self, trace_id, values):
         return percent(values, self._references.get(trace_id, 1.0)) if self.relative_overlay else values
@@ -337,7 +373,7 @@ class ChromatogramPanel(QWidget):
         return float(x0), float(x1)
 
     def data_x_range(self) -> tuple[float, float] | None:
-        finite = []
+        finite = [v for item in self._maps.values() for v in (item.time_edges[0], item.time_edges[-1])]
         for rt, _y in self._series.values():
             values = rt[np.isfinite(rt)] if rt.size else rt
             if values.size:
@@ -355,6 +391,7 @@ class ChromatogramPanel(QWidget):
         self._guard = True
         try:
             plots[0].setXRange(xmin, xmax, padding=0)
+            self._fit_maps(x=(xmin, xmax))
             if self.autoscale_y:
                 self._fit_all_y((xmin, xmax))
             elif self.relative_overlay:
@@ -372,9 +409,13 @@ class ChromatogramPanel(QWidget):
             xmin -= 0.5
             xmax += 0.5
         pad = (xmax - xmin) * 0.01
+        if self._maps:
+            self._wave_range = None
+            self._link_maps()
         self.set_x_range(xmin - pad, xmax + pad)
         if not self.autoscale_y:
             self._fit_all_y()
+            self._fit_maps(force=True)
 
     def autoscale_visible_y(self) -> None:
         self._fit_all_y()
@@ -409,7 +450,7 @@ class ChromatogramPanel(QWidget):
 
     def _rebuild_plots(self, keep_x: bool) -> None:
         self._cancel_emphasis()
-        rows = getattr(self, "_rows", [])
+        rows = self._rows
         previous = self.current_x_range() if keep_x else None
         if self._right_view is not None:
             self._right_view.sigXRangeChanged.disconnect(self._x_changed)
@@ -418,6 +459,7 @@ class ChromatogramPanel(QWidget):
             self._right_view.deleteLater()
             self._right_view = None
         self.view.ci.clear()
+        self._maps.clear()
         self._series.clear()
         self._labels.clear()
         self._plot_for_trace.clear()
@@ -430,57 +472,20 @@ class ChromatogramPanel(QWidget):
         self._colors.clear()
         self._references.clear()
         self._fitted = None
-        if not rows:
-            return
+        panes = rows
+        curves = []
         if self._mode == "overlay":
-            plot = self._new_plot(bottom=True)
-            self._overlay_plot = plot
-            self.view.ci.addItem(plot, row=0, col=0)
-            if not self.relative_overlay and any(self._units.get(row[0]) == 'mAU' for row in rows):
-                self._right_view = ChromatogramViewBox(self)
-                self._right_view.setMenuEnabled(False)
-                self._right_view.enableAutoRange(enable=False)
-                self.view.scene().addItem(self._right_view)
-                plot.showAxis('right')
-                plot.setLabel('right', 'Absorbance (mAU)')
-                plot.getAxis('right').enableAutoSIPrefix(False)
-                plot.getAxis('right').linkToView(self._right_view)
-                self._right_view.setXLink(plot)
-                self._right_view.sigXRangeChanged.connect(self._x_changed)
-                plot.getViewBox().sigResized.connect(self._sync_right_geometry)
-                self._sync_right_geometry()
-                plot.showAxis('left', any(self._units.get(row[0], 'counts') == 'counts' for row in rows))
-            legend = plot.addLegend(offset=(8, 8), sampleType=TraceSample)
-            legend.setLabelTextColor(INK)
-            legend.setVisible(self.legend_visible)
-            ion_units = [self._units.get(row[0], 'counts') for row in rows if self._units.get(row[0]) != 'mAU']
-            if self.relative_overlay:
-                plot.setLabel('left', 'Relative intensity (%)')
-                plot.getAxis('left').enableAutoSIPrefix(False)
-            elif ion_units:
-                plot.setLabel('left', self._unit_label(ion_units[0]))
-            # The legend may consume native double clicks before the scene
-            # delivers a synthetic double-click event to its sample.
-            legend.sigDoubleClicked.connect(self._cancel_emphasis)
-            for trace_id, title, color, rt, values in rows:
-                self._remember(trace_id, title, rt, values, plot)
-                if rt.size:
-                    self._add_curve(plot, trace_id, color, rt, values, name=title)
-                    sample = legend.items[-1][0]
-                    sample.trace_id = trace_id
-                    sample.setToolTip("Click the sample or plot line to toggle emphasis." +
-                                      (" Double-click the plot to inspect a scan." if self.inspection_enabled else ''))
-                    sample.clicked.connect(self._emphasis_click)
-                    self._samples[trace_id] = sample
-            self._add_cursors(plot)
-        else:
-            plots = []
-            with _one_layout_pass(self.view.ci.layout):
-                for index, row in enumerate(rows):
-                    plots.append(self._stacked_pane(index, row, index == len(rows) - 1))
-            # Link once each pane has its final width: X follows the first pane.
-            for plot in plots[1:]:
-                plot.setXLink(plots[0])
+            curves = [row for row in rows if not isinstance(row[4], AbsorbanceGrid)]
+            panes = [row for row in rows if isinstance(row[4], AbsorbanceGrid)]
+        with _one_layout_pass(self.view.ci.layout):
+            if curves:
+                self._overlay_pane(curves, maps_below=bool(panes))
+            for index, row in enumerate(panes):
+                self._stacked_pane(index + bool(curves), row, index == len(panes) - 1)
+        plots = self._plots()
+        for plot in plots[1:]:
+            plot.setXLink(plots[0])
+        self._link_maps()
         self.set_mouse_mode(self._mouse_mode)
         for tid, curve in self._curves.items():
             rt = self._series[tid][0]
@@ -497,18 +502,95 @@ class ChromatogramPanel(QWidget):
             # zooms retain manual Y; set_traces restores any retained pane bounds.
             self._fit_all_y()
 
+    def _overlay_pane(self, rows, maps_below):
+        plot = self._new_plot(bottom=not maps_below)
+        self._overlay_plot = plot
+        self._place_pane(plot, 0)
+        if not self.relative_overlay and any(self._units.get(row[0]) == 'mAU' for row in rows):
+            self._right_view = ChromatogramViewBox(self)
+            self._right_view.setMenuEnabled(False)
+            self._right_view.enableAutoRange(enable=False)
+            self.view.scene().addItem(self._right_view)
+            plot.showAxis('right')
+            plot.setLabel('right', 'Absorbance (mAU)')
+            plot.getAxis('right').enableAutoSIPrefix(False)
+            plot.getAxis('right').linkToView(self._right_view)
+            self._right_view.setXLink(plot)
+            self._right_view.sigXRangeChanged.connect(self._x_changed)
+            plot.getViewBox().sigResized.connect(self._sync_right_geometry)
+            self._sync_right_geometry()
+            has_counts = any(self._units.get(row[0], 'counts') == 'counts' for row in rows)
+            if maps_below:
+                plot.getAxis('right').setWidth(76)
+                if not has_counts:
+                    self._blank_axis(plot, 'left')
+            else:
+                plot.showAxis('left', has_counts)
+        legend = plot.addLegend(offset=(8, 8), sampleType=TraceSample)
+        legend.setLabelTextColor(INK)
+        legend.setVisible(self.legend_visible)
+        ion_units = [self._units.get(row[0], 'counts') for row in rows if self._units.get(row[0]) != 'mAU']
+        if self.relative_overlay:
+            plot.setLabel('left', 'Relative intensity (%)')
+            plot.getAxis('left').enableAutoSIPrefix(False)
+        elif ion_units:
+            plot.setLabel('left', self._unit_label(ion_units[0]))
+        # The legend may consume native double clicks before the scene
+        # delivers a synthetic double-click event to its sample.
+        legend.sigDoubleClicked.connect(self._cancel_emphasis)
+        for trace_id, title, color, rt, values in rows:
+            self._remember(trace_id, title, rt, values, plot)
+            if rt.size:
+                self._add_curve(plot, trace_id, color, rt, values, name=title)
+                sample = legend.items[-1][0]
+                sample.trace_id = trace_id
+                sample.setToolTip("Click the sample or plot line to toggle emphasis." +
+                                  (" Double-click the plot to inspect a scan." if self.inspection_enabled else ''))
+                sample.clicked.connect(self._emphasis_click)
+                self._samples[trace_id] = sample
+        self._add_cursors(plot)
+
+    @staticmethod
+    def _blank_axis(plot, side):
+        # Keep the time origin and width identical to the dual-axis overlay.
+        plot.showAxis(side)
+        axis = plot.getAxis(side)
+        axis.showLabel(False)
+        axis.setStyle(showValues=False, tickLength=0)
+        axis.setWidth(76)
+
+    def _place_pane(self, plot, index):
+        self.view.ci.addItem(plot, row=index, col=0)
+        self.view.ci.layout.setRowStretchFactor(index, 2 if plot.getViewBox().map_item is not None else 1)
+
     def _stacked_pane(self, index, row, bottom) -> pg.PlotItem:
         trace_id, title, color, rt, values = row
         plot = self._new_plot(bottom=bottom)
-        if self._units.get(trace_id, 'counts') != 'counts':
-            plot.setLabel('left', self._unit_label(self._units[trace_id]))
+        view = plot.getViewBox()
+        label = self._inplot_labels[trace_id] = PlotLabel(title, view)
+        if isinstance(values, AbsorbanceGrid):
+            item = self._maps[trace_id] = AbsorbanceItem(rt, values, view, label, color)
+            view.map_item = item
+            plot.addItem(item)
+            plot.addItem(item.horizontal)
+            plot.showGrid(x=False, y=False)
+            plot.setLabel('left', 'Wavelength (nm)')
             plot.getAxis('left').enableAutoSIPrefix(False)
-        self.view.ci.addItem(plot, row=index, col=0)
-        self._remember(trace_id, title, rt, values, plot)
-        if rt.size:
-            self._add_curve(plot, trace_id, color, rt, values)
+            if self._right_view is not None:
+                self._blank_axis(plot, 'right')
+            self._labels[trace_id] = title
+            self._plot_for_trace[trace_id] = plot
+            view.sigYRangeChanged.connect(self._wavelength_changed)
+        else:
+            unit = self._units.get(trace_id, 'counts')
+            if unit != 'counts':
+                plot.setLabel('left', self._unit_label(unit))
+                plot.getAxis('left').enableAutoSIPrefix(False)
+            self._remember(trace_id, title, rt, values, plot)
+            if rt.size:
+                self._add_curve(plot, trace_id, color, rt, values)
+        self._place_pane(plot, index)
         plot.setTitle(None)
-        self._inplot_labels[trace_id] = PlotLabel(title, plot.getViewBox())
         self._add_cursors(plot)
         return plot
 
@@ -529,10 +611,11 @@ class ChromatogramPanel(QWidget):
             cursors = dict(zip(self._plots(), zip(self._walk_lines, self._hover_lines)))
             kept = {row[0] for row in rows}
             for trace_id, plot in old.items():
+                plot.setYLink(None)
                 plot.setXLink(None)
                 self.view.ci.removeItem(plot)
                 if trace_id not in kept:
-                    for owned in (self._series, self._labels, self._curves, self._inplot_labels, self._colors):
+                    for owned in (self._maps, self._series, self._labels, self._curves, self._inplot_labels, self._colors):
                         owned.pop(trace_id, None)
             self._plot_for_trace = {}
             self._walk_lines = []
@@ -547,7 +630,9 @@ class ChromatogramPanel(QWidget):
                     if plot is None:
                         plot = self._stacked_pane(index, row, bottom)
                     else:
-                        self.view.ci.addItem(plot, row=index, col=0)
+                        self._place_pane(plot, index)
+                        if row[0] in self._maps:
+                            self._maps[row[0]].horizontal.hide()
                         plot.setLabel("bottom", "Retention time (min)" if bottom else "")
                         self._plot_for_trace[row[0]] = plot
                         for line in cursors[plot]:
@@ -558,6 +643,7 @@ class ChromatogramPanel(QWidget):
                     plots.append(plot)
             for plot in plots[1:]:
                 plot.setXLink(plots[0])
+            self._link_maps()
             self._curves = {row[0]: self._curves[row[0]] for row in rows if row[0] in self._curves}
             self.set_mouse_mode(self._mouse_mode)
             for tid, curve in self._curves.items():
@@ -581,7 +667,7 @@ class ChromatogramPanel(QWidget):
         return {'counts': 'Counts', 'mAU': 'Absorbance (mAU)', 'unknown': 'Native intensity (unit unspecified)'}.get(unit, unit)
 
     def _trace_view(self, trace_id):
-        if self._right_view is not None and self._units.get(trace_id) == 'mAU':
+        if self._right_view is not None and trace_id in self._series and self._units.get(trace_id) == 'mAU':
             return self._right_view
         return self._plot_for_trace[trace_id].getViewBox()
 
@@ -608,6 +694,8 @@ class ChromatogramPanel(QWidget):
     def update_colors(self, colors: dict[int, str]) -> None:
         self._rows = [(tid, title, colors.get(tid, color), rt, y) for tid, title, color, rt, y in self._rows]
         for trace_id, color in colors.items():
+            if trace_id in self._maps:
+                self._maps[trace_id].set_color(color)
             curve = self._curves.get(trace_id)
             if curve is not None:
                 self._colors[trace_id] = color
@@ -679,7 +767,8 @@ class ChromatogramPanel(QWidget):
         self._plot_for_trace[trace_id] = plot
 
     def _add_cursors(self, plot: pg.PlotItem) -> None:
-        walk = pg.InfiniteLine(angle=90, movable=False, pen=pg.mkPen("#b42318", width=1.6))
+        walk_line = MapWalkLine if plot.getViewBox().map_item is not None else pg.InfiniteLine
+        walk = walk_line(angle=90, movable=False, pen=pg.mkPen("#b42318", width=1.6))
         hover = pg.InfiniteLine(angle=90, movable=False, pen=pg.mkPen("#8a9099", width=1))
         walk.setZValue(12)
         hover.setZValue(11)
@@ -691,15 +780,69 @@ class ChromatogramPanel(QWidget):
         self._hover_lines.append(hover)
 
     def _plots(self) -> list[pg.PlotItem]:
-        seen: list[pg.PlotItem] = []
-        for plot in self._plot_for_trace.values():
-            if plot not in seen:
-                seen.append(plot)
-        return seen
+        first = [self._overlay_plot] if self._overlay_plot is not None else []
+        return list(dict.fromkeys([*first, *self._plot_for_trace.values()]))
+
+    def _curve_plots(self):
+        return list(dict.fromkeys(self._plot_for_trace[tid] for tid in self._series))
+
+    def _link_maps(self):
+        """Link the shown maps' wavelength axes; the caller fits their colors."""
+        self._map_window = None
+        # A hidden map keeps its scale and the shared wavelength window; a removed map's grid is gone.
+        self._map_scales = {group: scale for group, scale in self._map_scales.items()
+                            if group is None or group[1]() is not None}
+        views = [plot.getViewBox() for plot in self._plots() if plot.getViewBox().map_item is not None]
+        if not views:
+            return
+        extent = (min(v.map_item.wave_edges[0] for v in views), max(v.map_item.wave_edges[-1] for v in views))
+        already, self._guard = self._guard, True
+        try:
+            for view in views:
+                view.setYLink(None)
+                view.setLimits(yMin=extent[0], yMax=extent[1])
+            views[0].setYRange(*(self._wave_range or extent), padding=0)
+            for view in views[1:]:
+                view.setYLink(views[0])
+        finally:
+            self._guard = already
+        self._wave_range = tuple(views[0].viewRange()[1])
+
+    def _wavelength_changed(self, view, limits):
+        if not self._guard and view.map_item in self._maps.values():
+            self._wave_range = tuple(limits)
+            self._fit_maps()
+            self._settle_transforms()
+
+    def _fit_maps(self, x=None, force=False):
+        if not self._maps or self._wave_range is None:
+            return
+        x = self.current_x_range() if x is None else x
+        window = tuple(x), self._wave_range, self.match_y, self.autoscale_y
+        if not force and self._map_window == window:
+            return
+        self._map_window = window
+        groups = {}
+        for tid in sorted(self._maps):
+            item = self._maps[tid]
+            key, block = item.window(x, self._wave_range)
+            group = None if self.match_y else (tid, key[0])
+            groups.setdefault(group, []).append(((tid, *key), block, item))
+        for group, entries in groups.items():
+            key = tuple(entry[0] for entry in entries)
+            previous, limits = self._map_scales.get(group, ((), None))
+            # A frozen scale is kept only while one of its maps is still shown.
+            kept = {entry[:2] for entry in previous} & {entry[:2] for entry in key}
+            if limits is None or not kept or ((force or self.autoscale_y) and key != previous):
+                limits = color_limits([block for _, block, _ in entries]) or limits
+                self._map_scales[group] = key, limits
+            for _, block, item in entries:
+                item.set_scale(limits if block.size or item.levels is None else None, bool(block.size))
 
     def _apply_y_policy(self) -> None:
         for plot in self._plots():
-            plot.getViewBox().setMouseEnabled(x=True, y=not self.autoscale_y)
+            view = plot.getViewBox()
+            view.setMouseEnabled(x=True, y=view.map_item is not None or not self.autoscale_y)
         if self._right_view is not None:
             self._right_view.setMouseEnabled(x=True, y=not self.autoscale_y)
         self._apply_y_links()
@@ -707,13 +850,13 @@ class ChromatogramPanel(QWidget):
             self._fit_all_y()
 
     def _apply_y_links(self) -> None:
-        plots = self._plots()
+        plots = self._curve_plots()
         for plot in plots:
             plot.setYLink(None)
         if self.autoscale_y or not self.match_y or len(plots) < 2:
             return
-        for unit in {self._units.get(tid, 'counts') for tid in self._plot_for_trace}:
-            group = [plot for tid, plot in self._plot_for_trace.items() if self._units.get(tid, 'counts') == unit]
+        for unit in {self._units.get(tid, 'counts') for tid in self._series}:
+            group = [self._plot_for_trace[tid] for tid in self._series if self._units.get(tid, 'counts') == unit]
             master = self._plot_for_trace.get(self._active_id)
             if master not in group:
                 master = group[0] if group else None
@@ -740,6 +883,7 @@ class ChromatogramPanel(QWidget):
             return
         self._guard = True
         try:
+            self._fit_maps(x=_range)
             # Qt already propagates linked X changes. Writing X again here
             # feeds geometry-adjusted ranges back through the right ViewBox
             # while the scene is painting. Fit all Y using the received window.
@@ -757,10 +901,11 @@ class ChromatogramPanel(QWidget):
 
     def _fit_inputs(self, window):
         """What a non-relative fit reads (objects by identity) and the Y ranges it left."""
-        views = dict.fromkeys(self._trace_view(tid) for tid in self._plot_for_trace)
-        key = (tuple(map(float, window)), self._mode, self.match_y, tuple(self._units.items()),
-               tuple(self._plot_for_trace), tuple(tuple(map(float, view.viewRange()[1])) for view in views))
-        objects = [obj for tid, plot in self._plot_for_trace.items() for obj in (plot, self._series[tid])]
+        views = dict.fromkeys(self._trace_view(tid) for tid in self._series)
+        key = (tuple(map(float, window)), self._mode, self.match_y,
+               tuple((tid, self._units.get(tid)) for tid in self._series),
+               tuple(tuple(map(float, view.viewRange()[1])) for view in views))
+        objects = [obj for tid, series in self._series.items() for obj in (self._plot_for_trace[tid], series)]
         return key, objects + list(views)
 
     def _same_fit(self, window) -> bool:
@@ -788,10 +933,11 @@ class ChromatogramPanel(QWidget):
         self._guard = True
         try:
             self._update_relative_curves(window)
-            if self.match_y and len(self._plots()) > 1:
+            plots = self._curve_plots()
+            if self.match_y and len(plots) > 1:
                 self._fit_matched_y(window)
             else:
-                for plot in self._plots():
+                for plot in plots:
                     self._fit_plot(plot, window)
         finally:
             self._guard = already
@@ -801,22 +947,16 @@ class ChromatogramPanel(QWidget):
     def _fit_plot(self, plot: pg.PlotItem, window=None) -> None:
         x0, x1 = window if window is not None else plot.viewRange()[0]
         pieces = {}
-        for trace_id, owner in self._plot_for_trace.items():
-            if owner is not plot:
+        for trace_id, (rt, values) in self._series.items():
+            if self._plot_for_trace[trace_id] is not plot:
                 continue
-            rt, values = self._series[trace_id]
             visible = visible_signal(rt, values, float(x0), float(x1))
             pieces.setdefault(self._trace_view(trace_id), []).append(self._display_y(trace_id, visible))
         for view, parts in pieces.items():
-            values = np.concatenate(parts)
-            if self.relative_overlay:
-                values = np.r_[0., values] if values.size and np.any(values) else np.array([0., 100.])
-            view.setYRange(*padded_y(values), padding=0)
+            view.setYRange(*display_bounds(np.concatenate(parts), relative=self.relative_overlay), padding=0)
 
     def _fit_matched_y(self, window=None) -> None:
-        plots = self._plots()
-        if not plots:
-            return
+        plots = self._curve_plots()
         x0, x1 = window if window is not None else plots[0].viewRange()[0]
         for unit in {self._units.get(tid, 'counts') for tid in self._series}:
             ids = [tid for tid in self._series if self._units.get(tid, 'counts') == unit]
@@ -865,12 +1005,27 @@ class ChromatogramPanel(QWidget):
         return None
 
     def _moved(self, scene_pos) -> None:
-        for line in self._hover_lines:
-            line.setVisible(False)
-        hit = self._hit(scene_pos)
+        self._hide_hover()
+        hit = self._pane_hit(scene_pos)
         if hit is None:
             return
-        trace_id, x_value = hit
+        trace_id, point = hit
+        if trace_id in self._maps:
+            item = self._maps[trace_id]
+            cell = item.cell(point)
+            if cell is None:
+                self.readout.emit("")
+                return
+            i, j = cell
+            rt, nm, value = item.rt[i], item.grid.wavelength_nm[j], item.grid.absorbance_mau[i, j]
+            line = self._hover_lines[self._plots().index(self._plot_for_trace[trace_id])]
+            line.setPos(rt)
+            line.show()
+            item.horizontal.setPos(nm)
+            item.horizontal.show()
+            self.readout.emit(f"RT {rt:.4f} min    {nm:g} nm    {value:.6g} mAU    {self._labels[trace_id]}")
+            return
+        x_value = point.x()
         rt, values = self._series[trace_id]
         if rt.size == 0:
             return
@@ -886,23 +1041,35 @@ class ChromatogramPanel(QWidget):
                       else "No acquired value")
         self.readout.emit(f"RT {rt[index]:.4f} min    {value_text}    {self._labels[trace_id]}")
 
-    def leaveEvent(self, event) -> None:
+    def _hide_hover(self):
         for line in self._hover_lines:
-            line.setVisible(False)
+            line.hide()
+        for item in self._maps.values():
+            item.horizontal.hide()
+
+    def leaveEvent(self, event) -> None:
+        self._hide_hover()
         super().leaveEvent(event)
 
-    def _hit(self, scene_pos) -> tuple[int, float] | None:
-        if self._mode == "overlay":
-            plot = self._overlay_plot
-            if plot is None or not plot.getViewBox().sceneBoundingRect().contains(scene_pos):
-                return None
-            point = plot.getViewBox().mapSceneToView(scene_pos)
-            return self._nearest_overlay_trace(scene_pos), float(point.x())
+    def _pane_hit(self, scene_pos):
         for trace_id, plot in self._plot_for_trace.items():
-            if plot.getViewBox().sceneBoundingRect().contains(scene_pos):
-                point = plot.getViewBox().mapSceneToView(scene_pos)
-                return trace_id, float(point.x())
+            view = plot.getViewBox()
+            if view.sceneBoundingRect().contains(scene_pos):
+                if plot is self._overlay_plot:
+                    trace_id = self._nearest_overlay_trace(scene_pos)
+                return trace_id, view.mapSceneToView(scene_pos)
         return None
+
+    def _hit(self, scene_pos) -> tuple[int, float] | None:
+        hit = self._pane_hit(scene_pos)
+        if hit is None:
+            return None
+        trace_id, point = hit
+        item = self._maps.get(trace_id)
+        if item is not None:
+            cell = item.cell(point)
+            return None if cell is None else (trace_id, float(item.rt[cell[0]]))
+        return trace_id, point.x()
 
     def _nearest_overlay_trace(self, scene_pos) -> int:
         plot = self._overlay_plot

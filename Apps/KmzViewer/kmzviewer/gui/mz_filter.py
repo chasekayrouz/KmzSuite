@@ -33,7 +33,7 @@ class MzFilterBar(QWidget):
         self.status = QLabel("No m/z filter.")
         self.status.setWordWrap(True)
         self.setToolTip("Inclusive, display-only ion range. TIC sums, BPC maxima, and EIC window intersections; "
-                        "wavelength traces and spectra are unchanged. Clear restores the original traces.")
+                        "wavelength traces, isoabsorbance plots and spectra are unchanged. Clear restores the original traces.")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 3, 6, 3)
         layout.setSpacing(2)

@@ -219,7 +219,7 @@ class TraceTable(QTableWidget):
 
 class ExportDialog(QDialog):
     def __init__(self, traces, current_x, full_x=None, *, trace_data=None,
-                 single_trace=False, default_path="chromatograms.svg", parent=None, spectrum=None, initial_layout='stacked'):
+                 single_trace=False, has_maps=False, default_path="chromatograms.svg", parent=None, spectrum=None, initial_layout='stacked'):
         super().__init__(parent)
         self.setWindowTitle("SVG export preview")
         self.resize(1200, 800)
@@ -338,7 +338,8 @@ class ExportDialog(QDialog):
         preview_header.addWidget(self.legend)
         preview_layout.addLayout(preview_header)
         preview_layout.addWidget(self.preview, 1)
-        hint = QLabel("Drag names to reorder · table order is top to bottom · mixed traces use separate counts and absorbance axes")
+        hint = QLabel("Drag names to reorder · table order is top to bottom · mixed traces use separate counts and absorbance axes"
+                      + (" · isoabsorbance plots are not exported" if has_maps else ""))
         hint.setWordWrap(True)
         preview_layout.addWidget(hint)
         preview_layout.addWidget(self.table)

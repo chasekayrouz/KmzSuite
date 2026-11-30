@@ -459,8 +459,21 @@ class Templates:
 _UNSUPPORTED = {errno.ENOTSUP, errno.EOPNOTSUPP}
 
 
+def _size(path):
+    try:
+        return path.lstat().st_size
+    except OSError:
+        return None
+
+
 def _finalize_output(temporary, destination):
-    """Prefer atomic no-clobber publication; copy exclusively without hard links."""
+    """Publish the finished temporary file without overwriting anything.
+
+    A hard link is atomic and refuses an existing name. Volumes without hard links
+    (exFAT, FAT32, some network shares) get an exclusive reservation of the name,
+    then a rename onto it; a plain rename would replace a file or symlink that
+    appeared during conversion. Only a refused rename costs a verified copy.
+    """
     try:
         os.link(temporary, destination)
         return
@@ -470,25 +483,34 @@ def _finalize_output(temporary, destination):
 
     created = False
     try:
-        with temporary.open("rb") as source, destination.open("xb") as target:
+        with destination.open("xb") as target:
             created = True
-            expected_size = os.fstat(source.fileno()).st_size
-            shutil.copyfileobj(source, target, length=1024 * 1024)
-            target.flush()
             try:
-                os.fsync(target.fileno())
-            except OSError as error:
-                if error.errno not in _UNSUPPORTED:
+                os.replace(temporary, destination)
+                return
+            except OSError:
+                if not temporary.exists():
                     raise
-            if os.fstat(target.fileno()).st_size != expected_size:
-                raise OSError(errno.EIO, "Output copy size verification failed")
-            source.seek(0)
-            expected_digest = hashlib.file_digest(source, "sha256").digest()
+            # The volume refused the rename: copy through the reservation and verify.
+            with temporary.open("rb") as source:
+                expected_size = os.fstat(source.fileno()).st_size
+                shutil.copyfileobj(source, target, length=1024 * 1024)
+                target.flush()
+                try:
+                    os.fsync(target.fileno())
+                except OSError as error:
+                    if error.errno not in _UNSUPPORTED:
+                        raise
+                if os.fstat(target.fileno()).st_size != expected_size:
+                    raise OSError(errno.EIO, "Output copy size verification failed")
+                source.seek(0)
+                expected_digest = hashlib.file_digest(source, "sha256").digest()
         with destination.open("rb") as copied:
             if hashlib.file_digest(copied, "sha256").digest() != expected_digest:
                 raise OSError(errno.EIO, "Output copy checksum verification failed")
     except BaseException as error:
-        if created:
+        # Once the temporary is gone the rename happened and the destination is the output.
+        if created and temporary.exists():
             try:
                 destination.unlink()
             except OSError as cleanup_error:
@@ -497,7 +519,7 @@ def _finalize_output(temporary, destination):
 
 
 def write_mzml(reader, destination, progress=None, *, profile="full", mass_correction=None, sparse_format=FORMAT):
-    """Publish only a completely written file, never overwrite existing files.
+    """Write and fsync a temporary file, then publish it without overwriting an existing file.
 
     ``sparse_format`` exists for legacy-compatibility tests; production writes FORMAT.
     """
@@ -559,8 +581,8 @@ def write_mzml(reader, destination, progress=None, *, profile="full", mass_corre
             source_ref = getattr(reader, "source_ref", "WIFF")
             emit(f'<run id="run1" defaultInstrumentConfigurationRef="IC1" defaultSourceFileRef="{source_ref}">\n'.encode())
             emit(f'<spectrumList count="{total_spectra}" defaultDataProcessingRef="conversion">\n'.encode())
-            # Production readers serialize through templates of the same elements;
-            # other readers (and patched writer functions) keep stdlib serialization.
+            # Templates serve only the production WIFF reader; other readers (Agilent
+            # included) and patched writer functions keep stdlib serialization.
             templates = Templates(reader) if native.applies(reader) and not legacy else None
             tostring = lambda element: ET.tostring(element, encoding="utf-8") + b"\n"
             count = len(reader.scans)
@@ -620,22 +642,22 @@ def write_mzml(reader, destination, progress=None, *, profile="full", mass_corre
             emit(digest.hexdigest().encode() + b'</fileChecksum>\n</indexedmzML>\n')
             f.flush()
             os.fsync(f.fileno())
+            size = f.tell()
         completed = True
-        # Both paths refuse files/symlinks that appeared during conversion.
-        # os.replace would clobber them, and ordinary rename can do so too.
         _finalize_output(temporary, destination)
         published = True
-        temporary.unlink()
-        temporary = None
+        temporary.unlink(missing_ok=True)
     except BaseException as error:
-        if completed and not isinstance(error, FileExistsError):
-            detail = f"Completed temporary output retained at {temporary}."
-            if published:
-                detail += f" Final output is complete at {destination}; only temporary cleanup failed."
-            error.add_note(detail)
-            temporary = None  # Keep successful conversion work for recovery.
-        raise
-    finally:
-        if temporary is not None:
+        if completed:
+            retained = temporary.exists()
+            # A vanished temporary was renamed into place only if the destination holds its bytes.
+            if published or not retained and _size(destination) == size:
+                error.add_note(f"Final output is complete at {destination}.")
+            if retained and (published or not isinstance(error, FileExistsError)):
+                error.add_note(f"Completed temporary output retained at {temporary}.")
+            elif retained:
+                temporary.unlink(missing_ok=True)
+        elif temporary is not None:
             temporary.unlink(missing_ok=True)
+        raise
     return destination

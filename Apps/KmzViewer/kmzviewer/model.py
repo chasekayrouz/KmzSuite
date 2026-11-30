@@ -39,6 +39,17 @@ class ScanTable:
         return int(self.rt_min.shape[0])
 
 
+@dataclass(frozen=True, eq=False)
+class AbsorbanceGrid:
+    """Native mAU at each (DAD scan, acquired wavelength)."""
+    wavelength_nm: np.ndarray
+    absorbance_mau: np.ndarray
+
+    def __post_init__(self):
+        self.wavelength_nm.setflags(write=False)
+        self.absorbance_mau.setflags(write=False)
+
+
 @dataclass
 class Trace:
     """One plotted chromatogram. ``row`` indexes the parent file's ScanTable."""
@@ -55,6 +66,11 @@ class Trace:
     visible: bool = True
     extraction_key: tuple = ()
     mz_windows: tuple[tuple[float, float], ...] = ()
+    grid: AbsorbanceGrid | None = None
+
+    @property
+    def is_map(self) -> bool:
+        return self.grid is not None
 
     @property
     def group_key(self) -> str:
@@ -70,7 +86,7 @@ class Trace:
 
     @property
     def optical(self) -> bool:
-        return self.kind in {"twc", "ewc"}
+        return self.kind in {"twc", "ewc", "iso"}
 
     @property
     def unit(self) -> str:
@@ -159,9 +175,9 @@ class Session:
                 groups.setdefault(trace.group_key, []).append((loaded, trace))
         # Stable extraction order within each family; file sorting changes only
         # the order of sources inside a group, not the groups themselves.
-        kinds = {"tic": 0, "bpc": 1, "eic": 2, "twc": 3, "ewc": 4}
+        kinds = {"tic": 0, "bpc": 1, "eic": 2, "twc": 3, "ewc": 4, "iso": 5}
         return sorted(groups.items(), key=lambda item: (
-            kinds.get(item[1][0][1].kind, 5), min(t.trace_id for _, t in item[1])))
+            kinds.get(item[1][0][1].kind, 6), min(t.trace_id for _, t in item[1])))
 
     def set_visible(self, trace_id: int, visible: bool) -> None:
         found = self.find_trace(trace_id)

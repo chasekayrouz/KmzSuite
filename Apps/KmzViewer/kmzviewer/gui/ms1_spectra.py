@@ -11,10 +11,10 @@ from PySide6.QtWidgets import (
 
 from kmzcore.labels import format_mz_label, label_aware_y, select_peak_labels
 from kmzcore.qualified import qualified
-from kmzcore.ranges import padded_y
+from kmzcore.ranges import finite_values, padded_y
 from kmzcore.theme import INK, PAPER, SPECTRUM
 from kmzviewer.comparison import SpectrumFrame
-from kmzviewer.display_scale import peak_reference, percent, visible_signal
+from kmzviewer.display_scale import display_bounds, peak_reference, percent, visible_signal
 from kmzviewer.gui.axes import GridAxis
 
 
@@ -51,6 +51,7 @@ class SpectrumName(pg.TextItem):
         self.textItem.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
 
     def update_frame(self, frame, row=0):
+        """Position the title; return its bottom edge in pane pixels, or None when hidden."""
         view = self.parentItem()
         self.setColor(frame.color)
         metrics = QFontMetricsF(self.textItem.font())
@@ -58,6 +59,9 @@ class SpectrumName(pg.TextItem):
         self.setToolTip(frame.caption + ("\n" + frame.message if frame.message else ""))
         self.setPos(5, 2 + row * (metrics.height() + 2))
         self.setVisible(view.width() > 40 and view.height() > metrics.height() + 5)
+        if self.isVisible():
+            return self.mapRectToParent(self.boundingRect()).bottom()
+        return None
 
 
 class SpectrumPanel(QWidget):
@@ -73,6 +77,7 @@ class SpectrumPanel(QWidget):
     def __init__(self, parent=None, *, optical=False):
         super().__init__(parent)
         self.optical = optical
+        self.peak_labels = not optical
         self.x_label = 'Wavelength (nm)' if optical else 'm/z'
         self.y_label = 'Absorbance (mAU)' if optical else 'Counts'
         self._frames: list[SpectrumFrame] = []
@@ -97,7 +102,7 @@ class SpectrumPanel(QWidget):
 
         self.caption = ElidedLabel("Double-click a chromatogram to inspect an MS1 scan.")
         if optical:
-            self.caption.setText('Extract a wavelength chromatogram to inspect DAD spectra.')
+            self.caption.setText('Extract a wavelength chromatogram or an isoabsorbance plot to inspect DAD spectra.')
         self.position = ElidedLabel()
         self.position.hide()
         self.mode = QComboBox()
@@ -239,7 +244,7 @@ class SpectrumPanel(QWidget):
             count = len(self._frames) if self._mode == "stacked" else min(len(self._frames), 1)
             plots = []
             for index in range(max(1, count)):
-                axis = CountsAxis("left")
+                axis = GridAxis("left") if self.optical else CountsAxis("left")
                 axis.setWidth(57)
                 axis.setStyle(tickFont=self._label_font, tickTextOffset=3, autoExpandTextSpace=False)
                 axis.enableAutoSIPrefix(False)
@@ -274,7 +279,8 @@ class SpectrumPanel(QWidget):
                 plot.addItem(dots)
                 self._dots[frame.file_id] = dots
                 self._names[frame.file_id] = SpectrumName(plot.getViewBox(), self._label_font)
-                self._label_pools[frame.file_id] = []
+                if self.peak_labels:
+                    self._label_pools[frame.file_id] = []
             self._layout_key = key
         finally:
             self._guard = False
@@ -358,90 +364,27 @@ class SpectrumPanel(QWidget):
             plots = self._plots()
             x0, x1 = map(float, plots[0].viewRange()[0])
             self._label_items = []
+            plots_with_data = {self._plots_by_file[f.file_id] for f in self._frames if f.mz.size}
+            label = "Relative intensity (%)" if self.relative_overlay else ("mAU" if self.optical else "")
             for plot in plots:
-                plot.setLabel("left", "Relative intensity (%)" if self.relative_overlay else ("mAU" if self.optical else ""))
-                has_data = any(frame.mz.size for frame in self._frames
-                               if self._plots_by_file[frame.file_id] is plot)
                 axis = plot.getAxis("left")
+                if axis.labelText != label:
+                    plot.setLabel("left", label)
+                has_data = plot in plots_with_data
                 if axis.style["showValues"] != has_data:
                     axis.setStyle(showValues=has_data, tickLength=-5 if has_data else 0)
                     plot.showGrid(x=True, y=has_data, alpha=.10)
-            bounds = {}
-            candidates = {}
-            for index, frame in enumerate(self._frames):
-                plot = self._plots_by_file[frame.file_id]
-                view = plot.getViewBox()
-                self._names[frame.file_id].update_frame(frame, index if self._mode == "overlay" else 0)
-                x, y = (frame.mz, frame.intensity) if frame.centroid else frame.profile_curve
-                visible = visible_signal(x, y, x0, x1, sticks=frame.centroid)
-                self._references[frame.file_id] = peak_reference(visible) if self.relative_overlay else 1.0
-                self._draw_frame(frame)
-                # Include the physical zero baseline for centroid sticks and counts comparisons.
-                displayed = self._display_y(frame.file_id, visible)
-                if self.relative_overlay and (not displayed.size or not np.any(displayed)):
-                    displayed = np.array([0., 100.])
-                bounds[frame.file_id] = padded_y(np.r_[0., displayed])
-                candidates[frame.file_id] = select_peak_labels(frame.mz, frame.intensity, x0, x1,
-                    centroid=frame.centroid, view_width_px=view.width())
-            if self._mode == "overlay":
-                # One collision budget across every source, with the tallest visible peaks first.
-                combined = sorted(((float(self._display_y(fid, peak)), mass, fid, peak) for fid, points in candidates.items()
-                                   for mass, peak in points), reverse=True)
-                candidates = {frame.file_id: [] for frame in self._frames}
-                used = []
-                for _display_peak, mass, fid, peak in combined:
-                    px = (mass - x0) / max(x1 - x0, 1e-12) * plots[0].getViewBox().width()
-                    if all(abs(px - other) >= 72 for other in used):
-                        candidates[fid].append((mass, peak))
-                        used.append(px)
-            all_bounds = []
-            for frame in self._frames:
-                fid = frame.file_id
-                plot = self._plots_by_file[fid]
-                view = plot.getViewBox()
-                pool = self._label_pools[fid]
-                points = candidates[fid]
-                while len(pool) < len(points):
-                    item = pg.TextItem(color=INK, anchor=(.5, 1.15))
-                    item.setFont(self._label_font)
-                    item.setZValue(20)
-                    item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-                    item.textItem.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-                    plot.addItem(item, ignoreBounds=True)
-                    pool.append(item)
-                anchors = []
-                label_height = 0
-                for index, item in enumerate(pool):
-                    if index >= len(points):
-                        item.hide()
-                        continue
-                    mass, peak = points[index]
-                    item.msms_target = (fid, float(mass))
-                    item.setToolTip(f"{frame.name}\n{mass:g} nm; {peak:g} mAU" if self.optical else
-                                    f"{frame.name}\nRight-click to search MS/MS at m/z {mass!r} ±20 ppm.")
-                    item.setText(f'{mass:g}' if self.optical else format_mz_label(mass), color=frame.color if self._mode == "overlay" else INK)
-                    rect = item.textItem.boundingRect()
-                    title_height = QFontMetricsF(self._label_font).height() + 5
-                    band = title_height * (len(self._frames) if self._mode == "overlay" else 1)
-                    if view.height() < rect.height() * 1.15 + band + 12 or view.width() < rect.width() + 6:
-                        item.hide()
-                        continue
-                    px = (mass - x0) / max(x1 - x0, 1e-12) * view.width()
-                    half = rect.width() / 2
-                    shift = max(3 - (px - half), 0) - max(px + half - (view.width() - 3), 0)
-                    item.setAnchor((.5 - shift / rect.width(), 1.15))
-                    display_peak = float(self._display_y(fid, peak))
-                    item.setPos(mass, display_peak)
-                    item.show()
-                    self._label_items.append(item)
-                    anchors.append((mass, display_peak))
-                    label_height = max(label_height, rect.height() * 1.15 + band + 3)
-                bounds[fid] = label_aware_y(*bounds[fid], anchors, view.height(), label_height)
-                all_bounds.append(bounds[fid])
-            shared = (min(b[0] for b in all_bounds), max(b[1] for b in all_bounds))
-            for frame in self._frames:
-                limits = shared if self._mode == "overlay" or self.match_y.isChecked() else bounds[frame.file_id]
-                self._plots_by_file[frame.file_id].setYRange(*limits, padding=0)
+            shared = self._mode == "overlay" or self.match_y.isChecked()
+            groups = (self._frames,) if shared else ((frame,) for frame in self._frames)
+            for frames in groups:
+                displayed = list(self._displayed_frames(frames, x0, x1))
+                if self.peak_labels:
+                    limits = self._peak_label_range(frames, displayed, x0, x1)
+                else:
+                    limits = self._optical_range(displayed)
+                group_plots = plots if shared else [self._plots_by_file[frames[0].file_id]]
+                for plot in group_plots:
+                    plot.setYRange(*limits, padding=0)
         finally:
             self._guard = False
         # Apply view/label transforms now, as the next paint would; pyqtgraph's
@@ -451,9 +394,102 @@ class SpectrumPanel(QWidget):
         if self.view.isVisible() and qualified("Qt", "PySide6", "pyqtgraph"):
             self.view.scene().prepareForPaint()
 
+    def _displayed_frames(self, frames, x0, x1):
+        """Update each frame's title, reference and curve; yield (frame, view, displayed values, title bottom)."""
+        for row, frame in enumerate(frames):
+            fid = frame.file_id
+            view = self._plots_by_file[fid].getViewBox()
+            bottom = self._names[fid].update_frame(frame, row if self._mode == "overlay" else 0)
+            x, y = (frame.mz, frame.intensity) if frame.centroid else frame.profile_curve
+            visible = visible_signal(x, y, x0, x1, sticks=frame.centroid)
+            self._references[fid] = peak_reference(visible) if self.relative_overlay else 1.0
+            self._draw_frame(frame)
+            yield frame, view, self._display_y(fid, visible), bottom
+
+    def _optical_range(self, displayed):
+        """Pad the group's pooled values once; keep its maximum 3 px below the last title row, at most a third down."""
+        extrema = []
+        band, pane_height = 0., 1.
+        for _, view, values, bottom in displayed:
+            finite = finite_values(values)
+            if finite.size:
+                extrema.extend((finite.min(), finite.max()))
+            height = view.height()
+            if bottom is not None and height > 0:
+                clearance = min(bottom + 3, height / 3)
+                if clearance / height > band / pane_height:
+                    band, pane_height = clearance, height
+        bounds = display_bounds(extrema, relative=self.relative_overlay)
+        if extrema and band:
+            return label_aware_y(*bounds, [(0., max(extrema))], pane_height, band)
+        return bounds
+
+    def _peak_label_range(self, frames, displayed, x0, x1):
+        """MS1 fit: zero-anchored padding, then headroom for the peak labels placed here."""
+        bounds = {}
+        candidates = {}
+        for frame, view, values, _ in displayed:
+            if self.relative_overlay and (not values.size or not np.any(values)):
+                values = np.array([0., 100.])
+            bounds[frame.file_id] = padded_y(np.r_[0., values])
+            candidates[frame.file_id] = select_peak_labels(frame.mz, frame.intensity, x0, x1,
+                centroid=frame.centroid, view_width_px=view.width())
+        if self._mode == "overlay":
+            width = self.plot.getViewBox().width()
+            # One collision budget across every source, with the tallest visible peaks first.
+            combined = sorted(((float(self._display_y(fid, peak)), mass, fid, peak) for fid, points in candidates.items()
+                               for mass, peak in points), reverse=True)
+            candidates = {fid: [] for fid in candidates}
+            used = []
+            for _display_peak, mass, fid, peak in combined:
+                px = (mass - x0) / max(x1 - x0, 1e-12) * width
+                if all(abs(px - other) >= 72 for other in used):
+                    candidates[fid].append((mass, peak))
+                    used.append(px)
+        title_height = QFontMetricsF(self._label_font).height() + 5
+        band = title_height * (len(frames) if self._mode == "overlay" else 1)
+        for frame in frames:
+            fid = frame.file_id
+            plot = self._plots_by_file[fid]
+            view = plot.getViewBox()
+            pool = self._label_pools[fid]
+            points = candidates[fid]
+            while len(pool) < len(points):
+                item = pg.TextItem(color=INK, anchor=(.5, 1.15))
+                item.setFont(self._label_font)
+                item.setZValue(20)
+                item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+                item.textItem.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+                plot.addItem(item, ignoreBounds=True)
+                pool.append(item)
+            anchors = []
+            label_height = 0
+            for index, item in enumerate(pool):
+                if index >= len(points):
+                    item.hide()
+                    continue
+                mass, peak = points[index]
+                item.msms_target = (fid, float(mass))
+                item.setToolTip(f"{frame.name}\nRight-click to search MS/MS at m/z {mass!r} ±20 ppm.")
+                item.setText(format_mz_label(mass), color=frame.color if self._mode == "overlay" else INK)
+                rect = item.textItem.boundingRect()
+                if view.height() < rect.height() * 1.15 + band + 12 or view.width() < rect.width() + 6:
+                    item.hide()
+                    continue
+                px = (mass - x0) / max(x1 - x0, 1e-12) * view.width()
+                half = rect.width() / 2
+                shift = max(3 - (px - half), 0) - max(px + half - (view.width() - 3), 0)
+                item.setAnchor((.5 - shift / rect.width(), 1.15))
+                display_peak = float(self._display_y(fid, peak))
+                item.setPos(mass, display_peak)
+                item.show()
+                self._label_items.append(item)
+                anchors.append((mass, display_peak))
+                label_height = max(label_height, rect.height() * 1.15 + band + 3)
+            bounds[fid] = label_aware_y(*bounds[fid], anchors, view.height(), label_height)
+        return min(b[0] for b in bounds.values()), max(b[1] for b in bounds.values())
+
     def _label_context_menu(self, scene_pos):
-        if self.optical:
-            return None
         for item in reversed(self._label_items):
             if not item.isVisible() or not item.textItem.contains(item.textItem.mapFromScene(scene_pos)):
                 continue

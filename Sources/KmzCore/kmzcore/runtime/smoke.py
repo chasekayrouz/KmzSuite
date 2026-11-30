@@ -239,11 +239,14 @@ def run_smoke(app, window, key, destination):
                         assert not window.load_paths_sync([str(optical)])
                         loaded = list(window.session.files.values())[-1]
                         assert [t.kind for t in loaded.traces] == ['tic'] and window.dad_dock.isHidden()
-                        from kmzviewer.dad import WavelengthBand, WavelengthExtraction
+                        from kmzviewer.dad import IsoabsorbanceExtraction, WavelengthBand, WavelengthExtraction
                         window.extract_wavelength_sync([WavelengthExtraction(), WavelengthExtraction(WavelengthBand(254, 4))], [loaded.file_id])
                         assert abs(loaded.traces[1].y[0] - 40.) < 1e-10
                         assert abs(loaded.traces[2].y[0] - 43./3) < 1e-10
-                        window.inspect_rt(loaded.traces[1].trace_id, 1.1)
+                        window.extract_wavelength_sync([IsoabsorbanceExtraction()], [loaded.file_id])
+                        trace = loaded.traces[-1]
+                        assert trace.grid.absorbance_mau[0, 0] == -2.
+                        window.inspect_rt(trace.trace_id, 1.1)
                         window.overlay_action.setChecked(True)
                         state['dad_started'] = True
                         return
@@ -252,6 +255,9 @@ def run_smoke(app, window, key, destination):
                     assert window.dad_dock.isVisible()
                     assert window.dad_spectrum._frames[0].rt == 1.1
                     assert min(window.dad_spectrum._frames[0].intensity) == -2.
+                    window.plots.grab()
+                    item, = window.plots._maps.values()
+                    assert item.image is not None and not item.image.isNull()
                     assert window.plots.relative_overlay
                     assert window.plots._right_view is None
                     window.match_action.setChecked(True)
@@ -263,12 +269,15 @@ def run_smoke(app, window, key, destination):
                     window.dad_spectrum.set_mode('overlay')
                     window.dad_spectrum.plot.setXRange(252, 256, padding=0)
                     assert window.dad_spectrum.relative_overlay
+                    assert not window.dad_spectrum._label_items
                     curve = next(iter(window.dad_spectrum._curves.values()))
                     visible = curve.yData[(curve.xData >= 252) & (curve.xData <= 256)]
                     assert abs(float(visible.max()) - 100.) < 1e-8
                     for optical in (False, True):
                         preview = window.spectrum_export_dialog(optical)
                         assert preview is not None and preview.svg_bytes, preview.error.text() if preview else 'No spectra'
+                        if optical:
+                            assert b'data-peak' not in preview.svg_bytes
                         (output / ('dad-spectrum.svg' if optical else 'ms1-spectrum.svg')).write_bytes(preview.svg_bytes)
                         preview.deleteLater()
                     window.grab().save(str(output / 'dad-overlay.png'))
@@ -346,7 +355,7 @@ def run_smoke(app, window, key, destination):
                           'spectral_offline_smoke': state.get('spectral_done') if key == 'ms1' else None,
                           'mplconfigdir': os.environ.get('MPLCONFIGDIR'),
                           'document_delivery': 'LaunchServices cold/warm' if external else 'synthetic QFileOpenEvent and busy queue',
-                          'checks': ['manual', 'notices', 'two documents', 'deduplication', 'spectrum', *sorted(state.get('f_checks', [])), 'MS1 comparison/linked zoom/percent overlay/eyes/SVG/TIC/BPC/EIC/mz filter/cached reapply/filtered SVG/Clear/grouped removal/hidden traces/type grouping/multi-close/file ordering/DAD opt-in/TWC/EWC/dual axes/autoscale/spectrum SVG' if key == 'ms1' else 'precursor filter/H2O hypothesis', 'Quit/reader cleanup']}
+                          'checks': ['manual', 'notices', 'two documents', 'deduplication', 'spectrum', *sorted(state.get('f_checks', [])), 'MS1 comparison/linked zoom/percent overlay/eyes/SVG/TIC/BPC/EIC/mz filter/cached reapply/filtered SVG/Clear/grouped removal/hidden traces/type grouping/multi-close/file ordering/DAD opt-in/TWC/EWC/isoabsorbance/dual axes/autoscale/spectrum SVG' if key == 'ms1' else 'precursor filter/H2O hypothesis', 'Quit/reader cleanup']}
                 (output / 'result.json').write_text(json.dumps(result, indent=2))
                 app.exit(0)
         except Exception:

@@ -61,6 +61,8 @@ Good to know:
   skipped.
 - **One failure doesn't stop a batch.** Problems appear in the log; **Save Log**
   keeps a copy.
+- **The internal disk is the fastest destination.** Writing to an external or
+  network drive adds that drive's write time to every file.
 - **Files with several samples** open a dialog where you tick the samples to
   convert. Each becomes its own file, for example `sample_2.mzML`.
 - **UV (DAD) data** is added automatically when `sample.dad.scan` and
@@ -129,11 +131,25 @@ If you built KmzSuite from source, use `~/Applications/KmzSuite/kmzconvert` inst
 4. The eye icon beside each file in the navigator includes or removes its spectrum.
 5. Spectra zoom together. Hover over a peak to read its m/z and intensity.
 
-### UV (DAD) chromatograms
+### UV (DAD) chromatograms and isoabsorbance plots
 
 If the file contains UV data, choose **Wavelength → Extract TWC…** (total
 absorbance) or **Extract EWC…** (one wavelength, for example 254 nm with a 4 nm
-bandwidth). A **DAD Spectra** panel opens beside the MS1 spectra.
+bandwidth). A **DAD Spectra** panel opens beside the MS1 spectra. Its spectra
+zoom together and rescale to the visible wavelengths; hover to read wavelength
+and absorbance.
+
+To see the whole UV spectrum across a run, choose **Wavelength → Extract
+isoabsorbance plot…** and pick one or more files. Each file gets a map in the
+chromatogram stack: retention time across, wavelength upward, and absorbance as
+shading in the file's color, darker for more absorbance. The color bar shows
+the absorbance range in view. **Autoscale Y** refits it as you zoom, and **Match
+Y axes** gives every map the same range. Scroll or drag on the wavelength axis,
+or draw a **Zoom box**, to zoom wavelengths. Hover to read time, wavelength and
+absorbance; click or double-click to open the UV spectrum at that time.
+**Subtract reference band** removes drift shared by all wavelengths, but it also
+lowers the whole spectrum of any compound that absorbs in the reference band.
+Isoabsorbance plots are not included in SVG export.
 
 ### Export figures
 
