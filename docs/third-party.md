@@ -50,3 +50,11 @@ MassSpecGym/DreaMS embeddings retain their provider/source terms and provenance;
 they are not included in ordinary review bundles or source control. DreaMS
 weights and PyTorch are not redistributed. No public distribution or publication
 of those downloaded datasets is performed by this development task.
+
+The image at the top of the README shows public data only: Agilent acquisitions
+from MetaboLights studies MTBLS12637 and MTBLS1334, converted with KmzConvert;
+ProteoWizard's Agilent reader test mzML, with its UV spectra relabelled as
+absorption spectra so that KmzViewer reads them; and, in the reference-search
+panel, the fragment peaks of MassBank record MSBNK-ISAS_Dortmund-IA000368
+(9-HOTrE; N. Hoffmann, D. Kopczynski and B. Peng, ISAS Dortmund; CC BY-SA) from
+the GNPS-hosted MassBank library, with a structure drawing from GNPS.
