@@ -64,12 +64,20 @@ def extended_attributes(path):
         yield name, value.raw
 
 
-def fingerprint(app):
-    """Bind validation to bytes, POSIX modes, symlinks and stable extended attributes."""
+def fingerprint(app, *, installed=False):
+    """Bind validation to bytes, POSIX modes, symlinks and stable extended attributes.
+
+    Finder writes .DS_Store view state into any plain folder a user opens. For an
+    installed copy that file is host state, not payload; inside an app bundle it
+    still counts.
+    """
     app = Path(app)
     digest = sha256()
     for path in [app, *sorted(app.rglob('*'))]:
         mode = path.lstat().st_mode
+        if (installed and path.name == '.DS_Store' and stat.S_ISREG(mode)
+                and not any(part.endswith('.app') for part in (app.name, *path.relative_to(app).parts))):
+            continue
         digest.update(str(path.relative_to(app)).encode() + b'\0' + str(mode).encode() + b'\0')
         for key, value in extended_attributes(path):
             # macOS adds/updates its App Management label when signed apps run.
@@ -88,8 +96,9 @@ def fingerprint(app):
     return digest.hexdigest()
 
 
-def bundle_hashes(directory, apps=None):
-    return {name: fingerprint(Path(directory) / name) for name in (APPS if apps is None else apps)}
+def bundle_hashes(directory, apps=None, *, installed=False):
+    return {name: fingerprint(Path(directory) / name, installed=installed)
+            for name in (APPS if apps is None else apps)}
 
 
 def copy_bundle(source, target):
@@ -112,7 +121,7 @@ def running_apps(directory):
     count = lib.proc_listallpids(pids, ctypes.sizeof(pids))
     if count <= 0 or count >= len(pids):
         raise OSError('Cannot safely enumerate processes; retry')
-    prefixes = [str(Path(directory).resolve() / name) + '/' for name in APPS]
+    prefixes = [str(Path(directory).resolve() / name) + '/' for name in (*APPS, 'Converter')]
     found = []
     for pid in pids[:count]:
         buffer = ctypes.create_string_buffer(4096)

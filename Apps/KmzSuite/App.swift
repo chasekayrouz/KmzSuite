@@ -3,14 +3,18 @@ import SwiftUI
 import KmzMacSupport
 
 @main struct KmzSuiteApp: App {
+    @StateObject private var updates = UpdateNotice.live()
     var body: some Scene {
         WindowGroup {
             LauncherView()
+                .environmentObject(updates)
                 .suiteTheme()
-                .frame(width: 490, height: 540)
+                .frame(width: 490)
+                .frame(minHeight: 540)
         }
         .windowResizability(.contentSize)
         .commands {
+            UpdateCommands(updates: updates)
             CommandGroup(replacing: .help) {
                 Button("KmzSuite Manual") { NativeSupport.showManual("KmzSuite") }
             }
@@ -22,8 +26,10 @@ struct LauncherView: View {
     @State private var error: String?
     @State private var refreshed = false
     @State private var smokeStarted = false
+    @EnvironmentObject private var updates: UpdateNotice
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if updates.isShowingNotice { UpdateBanner() }
             Text("KmzSuite").font(.largeTitle.bold())
             Text("Choose a tool").foregroundStyle(SuiteTheme.muted)
             ForEach(SuiteTool.allCases) { tool in
@@ -54,6 +60,7 @@ struct LauncherView: View {
             .id(refreshed)
         }
         .padding(28)
+        .onAppear { updates.launcherAppeared() }
         .alert("Could not launch tool", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("OK") { error = nil }
         } message: { Text(error ?? "") }

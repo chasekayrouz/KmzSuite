@@ -1,7 +1,7 @@
 from pathlib import Path
 import os
 from PyInstaller.utils.hooks import collect_data_files, copy_metadata
-from kmzcore.version import LICENSE_NOTICE, MINIMUM_MACOS, __version__
+from kmzcore.version import BUILD_NUMBER, LICENSE_NOTICE, MINIMUM_MACOS, __version__
 
 root = Path(SPECPATH).parent
 generated = Path(os.environ['KMZ_BUILD_ASSETS'])
@@ -23,7 +23,7 @@ exe = EXE(pyz,a.scripts,[],exclude_binaries=True,name='KmzCoMet',console=False,
           argv_emulation=False,target_arch='arm64',codesign_identity=None)
 coll = COLLECT(exe,a.binaries,a.datas,name='KmzCoMet')
 app = BUNDLE(coll,name='KmzCoMet.app',icon=str(generated/'comet.icns'),bundle_identifier='org.kmzsuite.comet',
-             info_plist={'CFBundleShortVersionString':__version__,'CFBundleVersion':__version__,
+             info_plist={'CFBundleShortVersionString':__version__,'CFBundleVersion':str(BUILD_NUMBER),
                          'NSHighResolutionCapable':True,'LSMinimumSystemVersion':MINIMUM_MACOS,
                          'NSHumanReadableCopyright':LICENSE_NOTICE,
                          'CFBundleDocumentTypes':[

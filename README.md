@@ -14,8 +14,8 @@ chromatograms and spectra, browses MS/MS scans and compares MS1 features across 
 | **KmzCoMet** | Compares MS1 ion features across WIFF runs; plots EICs and PCA; exports CSV and Excel |
 | **KmzSuite** | Launcher for the four apps above |
 
-The viewers open any standard mzML file. Each app runs on its own and works offline
-unless you choose an online search.
+The viewers open standard mzML files. All four tools work offline with local data.
+The launcher can check GitHub for new releases.
 
 > **Status:** research software under active development. KmzConvert supports only
 > the SCIEX X500 data layouts it has been checked against, and Agilent TOF/Q-TOF
@@ -48,7 +48,10 @@ press **Return**.
 
 ### Update
 
-Quit the KmzSuite apps, download the new version and run its installer. It
+In the publisher-signed launcher, a one-time note lets you keep daily update checks
+on or turn them off. The **KmzSuite** menu has **Check for Updates…** and the
+automatic-check setting. **Download…** opens the release page in your browser.
+Quit the KmzSuite apps, download the package and run its installer. It
 replaces the previous version. Your settings and saved analyses are kept.
 
 ### Uninstall
@@ -99,40 +102,27 @@ git clone https://github.com/chasekayrouz/KmzSuite.git
 cd KmzSuite
 ```
 
-**4. Build the apps.**
-
-```sh
-./scripts/build.sh
-```
-
-The first build downloads Python 3.14 (shared by uv, without replacing any other
-Python on your Mac), creates a private Python environment inside the `KmzSuite`
-folder, downloads the packages it needs and compiles the apps. This takes a few
-minutes, depending on your internet connection; later builds are faster.
-
-**5. Run the tests (optional).**
-
-```sh
-./scripts/test.sh
-```
-
-**6. Install the apps.** Quit any KmzSuite apps that are open, then run:
+**4. Build and install.** Quit any open KmzSuite apps. From the clean local
+`main` branch, run:
 
 ```sh
 ./scripts/install-local.sh
 ```
 
-This checks the new apps and installs all five in `~/Applications/KmzSuite/`. The
-apps open and close by themselves for a moment during the checks; this is
-expected. If a check fails, your previous installation is left untouched.
+The installer builds a fresh copy of the committed source. The first build downloads
+Python 3.14 and the build dependencies. It then checks and installs all five apps
+in `~/Applications/KmzSuite/`. Apps briefly open and close during verification.
+A verified reinstall of the same commit preserves your previous rollback. Source
+builds offer manual update checks in the launcher.
+
+To run the development tests as well, use `./scripts/test.sh`.
 
 The installed apps don't need the `KmzSuite` source folder, the Terminal or Python
 to run. Keep the folder for updates:
 
 ```sh
 cd ~/KmzSuite
-git pull
-./scripts/build.sh
+git pull --ff-only
 ./scripts/install-local.sh
 ```
 
@@ -159,8 +149,13 @@ If you built from source, the command is `~/Applications/KmzSuite/kmzconvert`.
 
 ## Privacy
 
-Your data stays on your Mac. KmzSuite connects to the internet only when you ask it
-to:
+The publisher-signed KmzSuite launcher can request a small release feed from GitHub
+after you acknowledge its first-run note. Automatic checks run at most once per
+24 hours while the launcher is open. You can turn them off or check manually.
+GitHub receives the app name and your IP address. The request contains no
+research data, file names, installed version or personal identifier.
+
+The scientific tools use the network for the following actions you choose:
 
 - The first local spectral search downloads public reference libraries.
 - Optional DreaMS and online GNPS searches send only the selected spectrum's peaks

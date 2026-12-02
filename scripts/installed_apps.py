@@ -41,7 +41,8 @@ def archive_rollback(directory, archive, verification):
     names = [name for name in APPS if (directory/name).is_dir()]
     if set(names) not in (set(APPS), set(APPS)-{'KmzCoMet.app'}):
         raise ValueError('Previous installation is incomplete')
-    before = bundle_hashes(directory, names)
+    entries = sorted(p.name for p in directory.iterdir() if p.name != '.DS_Store')
+    before = bundle_hashes(directory, entries, installed=True)
     subprocess.run(['/usr/bin/ditto', '-c', '-k', '--sequesterRsrc', '--keepParent',
                     str(directory), str(archive)], check=True)
     with ZipFile(archive) as zipped:
@@ -53,7 +54,8 @@ def archive_rollback(directory, archive, verification):
         restored = verification / directory.name
         for name in names:
             validate_bundle(restored / name)
-        if bundle_hashes(restored, names) != before or bundle_hashes(directory, names) != before:
+        if (bundle_hashes(restored, entries, installed=True) != before
+                or bundle_hashes(directory, entries, installed=True) != before):
             raise RuntimeError('Rollback archive round-trip changed bundle contents')
     finally:
         # Finder can add metadata after rmtree has enumerated this temporary

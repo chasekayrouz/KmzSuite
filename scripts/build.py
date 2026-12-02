@@ -9,7 +9,8 @@ import plistlib
 import shutil
 import subprocess
 import sys
-from kmzcore.version import LICENSE_NOTICE, MINIMUM_MACOS, __version__
+from install_provenance import git, identity
+from kmzcore.version import BUILD_NUMBER, LICENSE_NOTICE, MINIMUM_MACOS, __version__
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -68,7 +69,7 @@ def main():
         shutil.copy2(ROOT / 'docs' / (name + '.html'), contents / 'Resources/docs' / (name + '.html'))
         shutil.copy2(ROOT / 'LICENSE', contents / 'Resources/LICENSE')
         info = dict(CFBundleIdentifier=identifier, CFBundleName=name, CFBundleDisplayName=name,
-                    CFBundleExecutable=name, CFBundlePackageType='APPL', CFBundleVersion=__version__,
+                    CFBundleExecutable=name, CFBundlePackageType='APPL', CFBundleVersion=str(BUILD_NUMBER),
                     CFBundleShortVersionString=__version__, LSMinimumSystemVersion=MINIMUM_MACOS, NSHighResolutionCapable=True,
                     NSHumanReadableCopyright=LICENSE_NOTICE, NSPrincipalClass='NSApplication')
         icon = 'suite' if name == 'KmzSuite' else 'convert'
@@ -88,7 +89,11 @@ def main():
     shutil.copytree(assets / 'THIRD_PARTY_LICENSES', products / 'licenses')
     shutil.copy2(ROOT / 'resources/THIRD_PARTY_NOTICES.txt', products / 'THIRD_PARTY_NOTICES.txt')
     shutil.copy2(ROOT / 'LICENSE', products / 'LICENSE.txt')
-    (products / 'build.json').write_text(json.dumps({'version': __version__, 'architecture': platform.machine(), 'python': platform.python_version(), 'built_utc': stamp}, indent=2) + '\n')
+    manifest = dict(version=__version__, build=BUILD_NUMBER, architecture=platform.machine(),
+                    python=platform.python_version(), built_utc=stamp)
+    if (ROOT / '.git').exists() and not git(ROOT, 'status', '--porcelain'):
+        manifest.update(identity(ROOT, git(ROOT, 'rev-parse', 'HEAD').decode().strip()))
+    (products / 'build.json').write_text(json.dumps(manifest, indent=2) + '\n')
     run([sys.executable, ROOT / 'scripts/check_versions.py', '--distribution', products])
     latest = ROOT / 'build/latest'
     temporary = ROOT / 'build/.latest-new'

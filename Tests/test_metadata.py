@@ -5,7 +5,7 @@ from pathlib import Path
 import plistlib
 
 import pytest
-from kmzcore.version import LICENSE_NOTICE, MINIMUM_MACOS, __version__
+from kmzcore.version import BUILD_NUMBER, LICENSE_NOTICE, MINIMUM_MACOS, __version__
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = spec_from_file_location('check_versions', ROOT / 'scripts/check_versions.py')
@@ -20,7 +20,7 @@ def test_public_source_versions_agree():
 @pytest.fixture
 def distribution(tmp_path):
     (tmp_path / 'build.json').write_text(json.dumps({
-        'version': __version__, 'python': (ROOT / '.python-version').read_text().strip()}))
+        'version': __version__, 'build': BUILD_NUMBER, 'python': (ROOT / '.python-version').read_text().strip()}))
     (tmp_path / 'LICENSE.txt').write_bytes((ROOT / 'LICENSE').read_bytes())
     for name in versions.APPS:
         contents = tmp_path / (name + '.app') / 'Contents'
@@ -28,7 +28,7 @@ def distribution(tmp_path):
         (contents / 'Resources/docs' / (name + '.html')).write_text('version ' + __version__)
         (contents / 'Resources/icon.icns').write_bytes(b'icns')
         (contents / 'Info.plist').write_bytes(plistlib.dumps({
-            'CFBundleShortVersionString': __version__, 'CFBundleVersion': __version__,
+            'CFBundleShortVersionString': __version__, 'CFBundleVersion': str(BUILD_NUMBER),
             'CFBundleIconFile': 'icon.icns', 'LSMinimumSystemVersion': MINIMUM_MACOS,
             'NSHumanReadableCopyright': LICENSE_NOTICE}))
     return tmp_path

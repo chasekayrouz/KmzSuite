@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 
+from install_provenance import verified_install
 from installed_apps import installed_directory, smoke
 from macos_apps import APPS, bundle_hashes, running_apps, validate_bundle
 
@@ -96,7 +97,9 @@ def check_install(directory):
         raise ValueError('A successful checkout-isolation receipt is required before cleanup')
     for name in APPS:
         validate_bundle(directory / name)
-    if bundle_hashes(directory) != receipt['bundle_sha256']:
+    if receipt.get('schema') == 2:
+        verified_install(directory, receipt['source'])
+    elif bundle_hashes(directory) != receipt['bundle_sha256']:
         raise ValueError('Installed apps changed since isolation validation')
     return directory
 

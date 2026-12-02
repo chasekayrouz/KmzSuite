@@ -1,7 +1,7 @@
 from pathlib import Path
 import os
 from PyInstaller.utils.hooks import collect_data_files, copy_metadata
-from kmzcore.version import LICENSE_NOTICE, MINIMUM_MACOS, __version__
+from kmzcore.version import BUILD_NUMBER, LICENSE_NOTICE, MINIMUM_MACOS, __version__
 
 root = Path(SPECPATH).parent
 key = os.environ['KMZ_BUILD_APP']
@@ -34,7 +34,7 @@ coll = COLLECT(exe, a.binaries, a.datas, name=name)
 app = BUNDLE(coll, name=name + '.app', icon=str(generated / (key + '.icns')),
              bundle_identifier=identifier,
              info_plist={
-                 'CFBundleShortVersionString': __version__, 'CFBundleVersion': __version__,
+                 'CFBundleShortVersionString': __version__, 'CFBundleVersion': str(BUILD_NUMBER),
                  'NSHighResolutionCapable': True, 'LSMinimumSystemVersion': MINIMUM_MACOS,
                  'NSHumanReadableCopyright': LICENSE_NOTICE,
                  'CFBundleDocumentTypes': [{

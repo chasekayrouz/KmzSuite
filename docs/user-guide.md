@@ -18,6 +18,12 @@ This guide walks through each app step by step. To install KmzSuite, follow the
 **Opening an app.** Press **Cmd+Space**, type the app name and press **Return**. Or
 open **KmzSuite** and click **Open** next to any tool.
 
+**Checking for updates.** Choose **KmzSuite → Check for Updates…** in the launcher.
+The publisher-signed launcher explains its daily GitHub check the first time you
+open it. Choose **Turn Off** there or change **Check for Updates Automatically**
+in the KmzSuite menu later. **Download…** opens the release page. Quit the apps
+and run the downloaded installer when you are ready.
+
 **Your files.**
 
 - A SCIEX acquisition is a `.wiff` file plus a `.wiff.scan` file with the same

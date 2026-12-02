@@ -41,6 +41,30 @@ def test_fingerprint_ignores_only_the_mutable_app_management_label(tmp_path, mon
         assert first != original and macos_apps.fingerprint(tmp_path) != first
 
 
+def test_installed_fingerprint_ignores_finder_view_state_only_in_plain_folders(tmp_path, monkeypatch):
+    import macos_apps
+    monkeypatch.setattr(macos_apps, 'extended_attributes', lambda _: [])
+    for folder in ('licenses/nested', 'Tool.app/Contents'):
+        (tmp_path / folder).mkdir(parents=True)
+    (tmp_path / 'licenses/notice.txt').write_text('notice')
+    original = macos_apps.fingerprint(tmp_path, installed=True)
+    for folder in ('.', 'licenses', 'licenses/nested'):
+        (tmp_path / folder / '.DS_Store').write_bytes(b'Finder view state')
+    assert macos_apps.fingerprint(tmp_path, installed=True) == original
+    assert macos_apps.fingerprint(tmp_path) != macos_apps.fingerprint(tmp_path, installed=True)
+    assert macos_apps.bundle_hashes(tmp_path, ['licenses'], installed=True) != macos_apps.bundle_hashes(tmp_path, ['licenses'])
+    (tmp_path / 'licenses/nested/.DS_Store').unlink()
+    (tmp_path / 'licenses/nested/.DS_Store').symlink_to('../notice.txt')
+    assert macos_apps.fingerprint(tmp_path, installed=True) != original
+    (tmp_path / 'licenses/nested/.DS_Store').unlink()
+    (tmp_path / 'Tool.app/Contents/.DS_Store').write_bytes(b'inside a bundle')
+    assert macos_apps.fingerprint(tmp_path, installed=True) != original
+    assert macos_apps.fingerprint(tmp_path / 'Tool.app', installed=True) == macos_apps.fingerprint(tmp_path / 'Tool.app')
+    (tmp_path / 'Tool.app/Contents/.DS_Store').unlink()
+    (tmp_path / 'licenses/notice.txt').write_text('changed')
+    assert macos_apps.fingerprint(tmp_path, installed=True) != original
+
+
 @pytest.mark.parametrize('change', ['bytes', 'mode', 'link', 'entry'])
 def test_fingerprint_still_detects_payload_changes(tmp_path, monkeypatch, change):
     import macos_apps
@@ -86,7 +110,7 @@ def test_rollback_cleanup_retries_only_finder_metadata(tmp_path, monkeypatch, re
     protected=tmp_path/'keep.txt';protected.write_text('original')
     monkeypatch.setattr(installed,'require_stopped',lambda p:None)
     monkeypatch.setattr(installed,'validate_bundle',lambda p:None)
-    monkeypatch.setattr(installed,'bundle_hashes',lambda *a:{'unchanged':'identity'})
+    monkeypatch.setattr(installed,'bundle_hashes',lambda *a,**k:{'unchanged':'identity'})
     def run(command,**kwargs):
         if '-c' in command:
             with ZipFile(archive,'w') as zipped:zipped.writestr('KmzSuite/check.txt','verified')

@@ -78,8 +78,8 @@ def run_handoff(app, window, key, destination, role):
     def verify_child():
         from kmz2viewer.gui.app import _read_filter
         from kmz2viewer.filter import ScanFilter, apply_filter
-        assert window.runtime.opened == set(expected['paths'])
-        assert _read_filter(window) == (ScanFilter(precursor_mz=expected['mass']), '')
+        assert window.runtime.opened == set(expected['paths']), sorted(window.runtime.opened)
+        assert _read_filter(window) == (ScanFilter(precursor_mz=expected['mass']), ''), _read_filter(window)
         assert window._matches == apply_filter(window.library.scans, ScanFilter(precursor_mz=expected['mass']))
         assert {scan.path for scan in window.library.scans} == set(expected['paths'])
 

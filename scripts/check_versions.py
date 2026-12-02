@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tomllib
 
-from kmzcore.version import COPYRIGHT, LICENSE_NOTICE, MINIMUM_MACOS, __version__
+from kmzcore.version import BUILD_NUMBER, COPYRIGHT, LICENSE_NOTICE, MINIMUM_MACOS, __version__
 
 ROOT = Path(__file__).resolve().parents[1]
 APPS = ('KmzSuite', 'KmzViewer', 'Kmz2Viewer', 'KmzConvert', 'KmzCoMet')
@@ -59,13 +59,14 @@ def check_source():
 def check_distribution(directory):
     manifest = json.loads((directory / 'build.json').read_text())
     equal('distribution manifest', manifest['version'])
+    equal('distribution build number', manifest['build'], BUILD_NUMBER)
     if not in_series(manifest['python'], python_series()):
         raise ValueError(f"distribution CPython runtime: expected {python_series()}.x, found {manifest['python']!r}")
     for name in APPS:
         contents = directory / (name + '.app') / 'Contents'
         info = plistlib.loads((contents / 'Info.plist').read_bytes())
-        for key in ('CFBundleShortVersionString', 'CFBundleVersion'):
-            equal(name + ' ' + key, info[key])
+        equal(name + ' CFBundleShortVersionString', info['CFBundleShortVersionString'])
+        equal(name + ' CFBundleVersion', info['CFBundleVersion'], str(BUILD_NUMBER))
         equal(name + ' LSMinimumSystemVersion', info.get('LSMinimumSystemVersion'), MINIMUM_MACOS)
         equal(name + ' NSHumanReadableCopyright', info.get('NSHumanReadableCopyright'), LICENSE_NOTICE)
         check_manual(contents / 'Resources/docs' / (name + '.html'))

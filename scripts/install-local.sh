@@ -1,5 +1,4 @@
 #!/bin/bash
 set -euo pipefail
-source "$(dirname "$0")/environment.sh"
-cd "$KMZ_ROOT"
-.venv/bin/python scripts/install_local.py "$@"
+cd "$(dirname "$0")/.."
+exec /usr/bin/python3 -B scripts/install_local.py "$@"
