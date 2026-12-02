@@ -55,6 +55,11 @@ The image at the top of the README shows public data only: Agilent acquisitions
 from MetaboLights studies MTBLS12637 and MTBLS1334, converted with KmzConvert;
 ProteoWizard's Agilent reader test mzML, with its UV spectra relabelled as
 absorption spectra so that KmzViewer reads them; and, in the reference-search
-panel, the fragment peaks of MassBank record MSBNK-ISAS_Dortmund-IA000368
-(9-HOTrE; N. Hoffmann, D. Kopczynski and B. Peng, ISAS Dortmund; CC BY-SA) from
-the GNPS-hosted MassBank library, with a structure drawing from GNPS.
+panel, the fragment peaks of [MassBank record MSBNK-ISAS_Dortmund-IA000368](https://github.com/MassBank/MassBank-data/blob/dev/ISAS_Dortmund/MSBNK-ISAS_Dortmund-IA000368.txt)
+(9-HOTrE) from the GNPS-hosted MassBank library, with a structure drawing from
+GNPS. The record credits Nils Hoffmann, Dominik Kopczynski and Bing Peng,
+© 2019 ISAS Dortmund, and identifies its license as CC BY-SA.
+
+The footer uses the [GitHub mark from Octicons](https://github.com/primer/octicons/blob/v9.6.0/icons/mark-github.svg)
+(© 2020 GitHub, Inc., [MIT license](https://github.com/primer/octicons/blob/v9.6.0/LICENSE)).
+The Invertocat is a trademark of GitHub, Inc.

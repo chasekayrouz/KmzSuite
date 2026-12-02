@@ -1,6 +1,6 @@
 # KmzSuite
 
-![KmzSuite on a Mac: chromatograms and MS1 spectra of four runs in KmzViewer, with UV, MS/MS search, Kmz2Viewer, KmzCoMet and KmzConvert panels](docs/showcase.png)
+[![KmzSuite on a Mac: chromatograms and MS1 spectra of four runs in KmzViewer, with UV, MS/MS search, Kmz2Viewer, KmzCoMet and KmzConvert panels](docs/showcase.png)](https://github.com/chasekayrouz/KmzSuite)
 
 Mass spectrometry tools for Macs with Apple Silicon. KmzSuite converts SCIEX X500
 WIFF and Agilent MassHunter (`.d`) acquisitions to standard mzML, displays
