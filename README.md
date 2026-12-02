@@ -167,6 +167,10 @@ to:
   and precursor information, never files or file names.
 - Loading a reference structure or record fetches that public entry from GNPS.
 
+## Contributors
+
+OpenAI Codex and Anthropic Claude contributed to the project documentation and the showcase above.
+
 ## License
 
 KmzSuite is released under the [MIT License](LICENSE). Bundled third-party
