@@ -51,7 +51,7 @@ def tokens(rng, gaps):
 @pytest.fixture
 def acquisition(tmp_path, monkeypatch):
     rng = np.random.default_rng(29)
-    streams = {'FileRec_Str': 'SCIEX OS 2.2.0.0'.encode('utf-16le')}
+    streams = {'FileRec_Str': 'SCIEX OS 2.2.0.0&File Version:  2.00'.encode('utf-16le')}
     period = bytearray(78); struct.pack_into('<I', period, 74, 2)
     method = {'Period0/PeriodStream': period}
     for exp, kind in enumerate((8, 9)):

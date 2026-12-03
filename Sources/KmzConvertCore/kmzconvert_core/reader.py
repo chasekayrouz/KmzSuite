@@ -1,4 +1,4 @@
-"""Narrow X500 SCIEX OS 2.x reader through WIFF + WIFF.SCAN sidecars.
+"""Narrow X500 SCIEX OS reader through WIFF + WIFF.SCAN sidecars.
 
 The opaque WIFF2 payload is not decoded. WIFF2 or WIFF can be the discovery
 entry point. No reference mzML, vendor library, or network access is used.
@@ -145,7 +145,7 @@ def mass_range_parameters(data):
 
 
 class WiffReader:
-    # This reader accepts only the qualified X500 positive SCIEX OS 2.x layout.
+    # This reader accepts only the qualified X500 positive SCIEX OS layout.
     sparse_profile_sampling_family = "sciex-positive-tof-framed-profile-v1"
     # Subclasses may supply an exact equivalent scan-preamble parser.
     scan_metadata = staticmethod(scan_metadata)
@@ -234,9 +234,15 @@ class WiffReader:
         self.instrument = dict(part.split(":", 1) for part in instrument[0].split(",") if ":" in part)
         self.instrument = {k.strip(): v.strip() for k, v in self.instrument.items()}
         require(self.instrument.get("Mass Spectrometer") == "X500 QTOF", "Only X500 QTOF is validated")
-        software = re.search(r"SCIEX OS [\d.]+", s["FileRec_Str"].decode("utf-16le", errors="replace"))
+        file_record = s["FileRec_Str"].decode("utf-16le", errors="replace")
+        software = re.search(r"SCIEX OS \d+(?:\.\d+)*", file_record)
         self.acquisition_software = software[0] if software else None
-        require(self.acquisition_software is not None and self.acquisition_software.startswith("SCIEX OS 2."), "Only SCIEX OS 2.x layout is validated")
+        require(self.acquisition_software is not None, "Missing SCIEX OS acquisition software identity")
+        # The SCIEX OS release is provenance, not a gate (2.x and 5.0 write the same
+        # layout). The declared WIFF file version and the structural checks below are.
+        file_version = re.findall(r"File Version:[ \t]*(\d+(?:\.\d+)*)", file_record)
+        require(file_version == ["2.00"], f"Unsupported WIFF file version {', '.join(file_version) or '(missing)'}; "
+                "only file version 2.00 is validated")
         periods = {p.split("/")[3] for p in s if re.match(re.escape(method_root) + r"Period\d+/", p)}
         require(periods == {"Period0"}, "Only single-period acquisitions are validated")
         period = s[method + "PeriodStream"]

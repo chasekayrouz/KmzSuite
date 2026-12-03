@@ -1,4 +1,4 @@
-"""Guarded SCIEX OS 2.x DAD sidecars, corroborated by the WIFF DAD streams.
+"""Guarded SCIEX OS DAD sidecars, corroborated by the WIFF DAD streams.
 
 This is a qualified layout, not a general DAD decoder. No vendor software or
 reference export is used. The KmzConvert manual lists the remaining limits.

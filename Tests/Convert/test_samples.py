@@ -27,7 +27,7 @@ def framed_segments(payloads):
 
 @pytest.fixture
 def multi(tmp_path, monkeypatch):
-    streams = {'FileRec_Str': 'SCIEX OS 2.2.0.0'.encode('utf-16le')}
+    streams = {'FileRec_Str': 'SCIEX OS 2.2.0.0&File Version:  2.00'.encode('utf-16le')}
     period = bytearray(78); struct.pack_into('<I', period, 74, 2)
     method = {'Period0/PeriodStream': period}
     for exp, kind in enumerate((8, 9)):
@@ -115,6 +115,32 @@ def test_rejects_ambiguous_or_damaged_sample_data(multi, damage):
     with pytest.raises(FormatError):
         with WiffReader(path, sample_id=2) as r:
             r.arrays(r.scans[0])
+
+
+@pytest.mark.parametrize('software', ['SCIEX OS 2.2.0.0', 'SCIEX OS 5.0.1.190', 'SCIEX OS 9.1'])
+def test_any_sciex_os_release_with_the_qualified_layout_is_read(multi, tmp_path, software):
+    path, streams = multi
+    streams['FileRec_Str'] = f'GUKGeneric${software}&File Version:  2.00'.encode('utf-16le')
+    with WiffReader(path, sample_id=2) as r:
+        assert r.acquisition_software == software
+    assert main([str(path), '--sample', '2', '-o', str(tmp_path/'out.mzML')]) == 0
+    assert f'version="{software.removeprefix("SCIEX OS ")}"' in (tmp_path/'out_2.mzML').read_text()
+
+
+@pytest.mark.parametrize('change, message', [
+    ('identity', 'acquisition software'), ('missing version', r'file version \(missing\)'),
+    ('file version', 'file version 2.10'), ('layout', 'period record')])
+def test_unidentified_or_changed_layouts_are_refused(multi, change, message):
+    path, streams = multi
+    record = {'identity': 'Analyst 1.7.3&File Version:  2.00', 'missing version': 'SCIEX OS 9.1',
+              'file version': 'SCIEX OS 9.1&File Version:  2.10'}.get(change, 'SCIEX OS 9.1&File Version:  2.00')
+    streams['FileRec_Str'] = record.encode('utf-16le')
+    if change == 'layout':
+        # A future release that changes a parsed record is refused by the structural checks.
+        for ident in (2, 7):
+            streams[f'MethodSubtree/Method{ident}/DeviceMethod0/Period0/PeriodStream'] += bytes(4)
+    with pytest.raises(FormatError, match=message):
+        WiffReader(path, sample_id=2)
 
 
 @pytest.mark.parametrize('profile', ['full', 'sparse'])

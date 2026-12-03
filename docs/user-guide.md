@@ -270,8 +270,11 @@ rm -rf .venv
 
 ## Limitations
 
-- **SCIEX conversion** supports X500-series acquisitions from SCIEX OS 2.x:
-  positive-mode TOF MS profile data with data-dependent MS/MS, one period.
+- **SCIEX conversion** supports X500-series acquisitions from SCIEX OS:
+  positive-mode TOF MS profile data with data-dependent MS/MS, one period. Files
+  from SCIEX OS 2.x and 5.0 have been checked. Other releases are accepted when
+  they write the same WIFF format (file version 2.00) and layout; a file that
+  differs is refused with a message naming the difference.
   Negative polarity, other instruments, WIFF2-only data, multiple periods and
   multi-sample files whose methods differ are refused. Precursor charge, isolation
   width and activation type are not decoded.
