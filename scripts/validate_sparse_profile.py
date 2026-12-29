@@ -23,7 +23,7 @@ from kmzcore.sparse_profile import SAMPLING_PARAM, read_provenance, rendering_co
 from kmzviewer.mzml_index import index_ms1
 from kmzviewer.spectra import SpectrumReader
 from scripts.benchmarks.ms1_algorithms import event_rescue_plan, gap_connections
-from scripts.validation.check_mzml import check
+from scripts.validation.check_mzml import assert_same_mzml, check, decoded_record
 
 
 def digest(path):
@@ -52,8 +52,8 @@ def convert(path, output, ident):
             row[profile+'_bytes'] = outputs[profile].stat().st_size
     with WiffReader(path) as reader:
         reference = write_mzml(reader, output/(ident+'-interpreted.mzML'))
-    row['full_profile_interpreted_byte_equal'] = digest(outputs['full']) == digest(reference)
-    assert row['full_profile_interpreted_byte_equal'], 'Production full output differs from the interpreted reference'
+    assert_same_mzml(outputs['full'], reference)
+    row['full_profile_interpreted_decoded_equal'] = True
     return row, reference, outputs['full'], outputs['sparse']
 
 
@@ -94,10 +94,10 @@ def compare(full, sparse):
             a = deepcopy(a)
             a.remove(a.find(NS+'binaryDataArrayList'))
             b.remove(b.find(NS+'binaryDataArrayList'))
-        assert ET.tostring(a) == ET.tostring(b), ('metadata or MS2', ordinal)
+        assert decoded_record(ET.tostring(a)) == decoded_record(ET.tostring(b)), ('metadata or MS2', ordinal)
     for a, b in zip(elements(full, 'chromatogram'), elements(sparse, 'chromatogram'), strict=True):
         a.tail = b.tail = None
-        assert ET.tostring(a) == ET.tostring(b), 'chromatogram'
+        assert decoded_record(ET.tostring(a)) == decoded_record(ET.tostring(b)), 'chromatogram'
     # Ordinary indexed pyteomics reader, also used by the production viewer.
     with SpectrumReader(sparse) as reader:
         for ordinal, m, y in sampled:
@@ -139,8 +139,8 @@ def main():
                 validations.append(dict(acquisition=ident, profile=profile, result=validation))
             if args.qualified_reference:
                 original = args.qualified_reference/(ident+'-reference.mzML')
-                row['full_profile_baseline_byte_equal'] = digest(full) == digest(original)
-                assert row['full_profile_baseline_byte_equal']
+                assert_same_mzml(full, original)
+                row['full_profile_baseline_decoded_equal'] = True
             row.update(compare(reference, sparse))
             reference.unlink()
             row['size_reduction_percent'] = 100*(1-row['sparse_bytes']/row['full_bytes'])

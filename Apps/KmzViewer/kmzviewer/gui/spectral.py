@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from kmzcore.cancel import Cancelled
-from kmzcore.runtime.qt import WindowRuntime
+from kmzcore.runtime.qt import WindowRuntime, save_path
 from kmzviewer.gnps import finite, load_analysis, matching_scans, prepare_query
 from kmzviewer.gnps_client import qt_request
 from kmzviewer.gui.gnps import GnpsWindow, GnpsWorker, StructureView, show_peaks
@@ -689,11 +689,9 @@ class SpectralWindow(QMainWindow):
     def save_dialog(self):
         if not self.analysis:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Save spectral analysis", self.saved_path or "Spectral analysis.kmzspectra",
-            "KmzViewer spectral analysis (*.kmzspectra)")
+        path = save_path(self, "Save spectral analysis", self.saved_path or "Spectral analysis.kmzspectra",
+                         "KmzViewer spectral analysis (*.kmzspectra)", ".kmzspectra")
         if path:
-            if not path.lower().endswith(".kmzspectra"):
-                path += ".kmzspectra"
             try:
                 save_spectral_analysis(path, self.analysis)
                 self.saved_path = path

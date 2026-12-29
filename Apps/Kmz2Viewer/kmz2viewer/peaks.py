@@ -59,23 +59,6 @@ def total_intensity(intensity: np.ndarray) -> float:
     return float(np.sum(finite, dtype=np.float64))
 
 
-def max_in_window(mz: np.ndarray, intensity: np.ndarray, lower: float, upper: float) -> float:
-    if mz.size == 0 or upper < lower:
-        return 0.0
-    order = np.argsort(mz, kind="mergesort") if mz.size > 1 and np.any(np.diff(mz) < 0) else None
-    if order is not None:
-        mz = mz[order]
-        intensity = intensity[order]
-    left = int(np.searchsorted(mz, lower, side="left"))
-    right = int(np.searchsorted(mz, upper, side="right"))
-    if left >= right:
-        return 0.0
-    chunk = intensity[left:right]
-    finite = chunk[np.isfinite(chunk)]
-    if finite.size == 0:
-        return 0.0
-    return float(np.max(finite))
-
 
 def top_peaks(
     mz: np.ndarray,

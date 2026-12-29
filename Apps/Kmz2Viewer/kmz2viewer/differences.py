@@ -115,7 +115,7 @@ def analyze_spectrum(
     anchors, added, virtual = select_anchors(
         mz, intensity, centroid=centroid, precursor_mz=precursor_mz
     )
-    charge_blocks_precursor = charge is not None and charge > 1
+    charge_blocks_precursor = charge is not None and abs(charge) > 1
     pairs: list[PairAssignment] = []
     for left in range(len(anchors)):
         for right in range(left + 1, len(anchors)):

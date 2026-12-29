@@ -105,17 +105,17 @@ def test_filters_combine_with_and(tmp_path):
     assert len(apply_filter(scans, ScanFilter())) == 4
     precursor = apply_filter(scans, ScanFilter(precursor_mz=250.0, precursor_tolerance=20, precursor_unit="ppm"))
     assert {scan.scan_id for scan in precursor} == {"early", "profile", "other"}
-    fragment = apply_filter(scans, ScanFilter(fragment_mz=132.076, fragment_tolerance=20, fragment_unit="ppm"))
+    fragment = apply_filter(scans, ScanFilter(fragment_mz=(132.076,), fragment_tolerance=20, fragment_unit="ppm"))
     assert {scan.scan_id for scan in fragment} == {"early", "late", "profile", "other"}
     strong = apply_filter(
         scans,
-        ScanFilter(fragment_mz=132.076, fragment_tolerance=20, fragment_unit="ppm", fragment_min_percent=30),
+        ScanFilter(fragment_mz=(132.076,), fragment_tolerance=20, fragment_unit="ppm", fragment_min_percent=30),
     )
     # early: 50/100 = 50%. late: 4/4 = 100%. profile: 20/20 = 100%. other: 100%.
     assert {scan.scan_id for scan in strong} == {"early", "late", "profile", "other"}
     weak_hidden = apply_filter(
         scans,
-        ScanFilter(fragment_mz=100.0, fragment_tolerance=0.01, fragment_unit="Da", fragment_min_percent=20),
+        ScanFilter(fragment_mz=(100.0,), fragment_tolerance=0.01, fragment_unit="Da", fragment_min_percent=20),
     )
     assert weak_hidden == []
     window = apply_filter(scans, ScanFilter(rt_min=5.0, rt_max=5.5))
@@ -128,7 +128,7 @@ def test_filters_combine_with_and(tmp_path):
             precursor_mz=250.0,
             precursor_tolerance=20,
             precursor_unit="ppm",
-            fragment_mz=132.076,
+            fragment_mz=(132.076,),
             fragment_tolerance=20,
             fragment_unit="ppm",
             rt_min=5.0,

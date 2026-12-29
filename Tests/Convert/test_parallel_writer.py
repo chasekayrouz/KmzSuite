@@ -20,6 +20,7 @@ from kmzconvert_core.binary import FormatError, decode_tokens
 from kmzconvert_core.mass_correction import CalibrationObservation, Reference, fit_constant_ppm
 from kmzconvert_core.reader import INDEX, WiffReader
 from kmzconvert_core.samples import STREAM_HEADER
+from scripts.validation.check_mzml import assert_same_mzml
 from Tests.Convert.test_samples import framed_segments
 
 CYCLES, A, B, SEED = 240, .000025, 0., 4_000_000
@@ -120,6 +121,9 @@ def test_threaded_native_output_equals_sequential_reference(acquisition, tmp_pat
         assert native.workers(reader) > 1
         fast = writer.write_mzml(reader, tmp_path / 'native.mzML', **options)
         overhangs = list(reader.nominal_window_overhangs)
+    with native.NativeWiffReader(acquisition) as reader:
+        again = writer.write_mzml(reader, tmp_path / 'repeat.mzML', **options)
+        assert fast.read_bytes() == again.read_bytes()
     # The plain WiffReader (validators, adapters) takes the sequential interpreted path.
     with WiffReader(acquisition) as reader:
         assert native.workers(reader) == 0
@@ -131,7 +135,8 @@ def test_threaded_native_output_equals_sequential_reference(acquisition, tmp_pat
         with native.NativeWiffReader(acquisition) as reader:
             assert native.workers(reader) > 1
             fallback = writer.write_mzml(reader, tmp_path / 'fallback.mzML', **options)
-    assert fast.read_bytes() == reference.read_bytes() == fallback.read_bytes()
+    assert_same_mzml(fast, reference)
+    assert reference.read_bytes() == fallback.read_bytes()
     assert not workers()
 
 

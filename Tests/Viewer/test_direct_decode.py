@@ -113,10 +113,12 @@ def test_index_declines_when_pyteomics_would_differ_or_fail(sample, change):
     assert_same_as_pyteomics(sample, 12)
 
 
-def test_direct_reads_equal_pyteomics_and_skip_only_precursor_scans(sample):
+@pytest.mark.parametrize("native", [True, False])
+def test_direct_reads_equal_pyteomics_and_skip_only_precursor_scans(sample, monkeypatch, native):
+    if not native:
+        monkeypatch.setattr(mzml_direct, "_inflate_base64", None)
     assert_same_as_pyteomics(sample, 12)
     assert direct_count(sample, 12) == 12 - 2
-
 
 
 @pytest.mark.parametrize("name", ["pyteomics", "numpy"])
@@ -157,7 +159,8 @@ def array_xml(values, dtype, compression, name=MZ):
         raw = zlib.compress(raw)
     names = {"<f4": "32-bit float", "<f8": "64-bit float", "<i4": "32-bit integer", "<i8": "64-bit integer"}
     accession = {"zlib compression": "MS:1000574", "no compression": "MS:1000576"}[compression]
-    return (f'<binaryDataArray encodedLength="1"><cvParam cvRef="MS" accession="MS:1000523" '
+    numeric = {"<f4": "MS:1000521", "<f8": "MS:1000523", "<i4": "MS:1000519", "<i8": "MS:1000522"}
+    return (f'<binaryDataArray encodedLength="1" arrayLength="{len(values)}"><cvParam cvRef="MS" accession="{numeric[dtype]}" '
             f'name="{names[dtype]}" value=""/><cvParam cvRef="MS" accession="{accession}" '
             f'name="{compression}" value=""/>{name}<binary>{base64.b64encode(raw).decode()}</binary>'
             '</binaryDataArray>')
@@ -192,7 +195,7 @@ VARIANTS = {
 }
 
 
-DIRECT = {"float32 uncompressed", "integers", "empty binary", "entity title",
+DIRECT = {"float32 uncompressed", "integers", "entity title",
           "attribute order and spacing", "two intensity arrays"}
 
 

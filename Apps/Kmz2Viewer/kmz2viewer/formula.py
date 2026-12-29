@@ -14,11 +14,13 @@ from dataclasses import dataclass
 
 import numpy as np
 
-MASS_C = 12.0
-MASS_H = 1.00782503224
-MASS_N = 14.00307400443
-MASS_O = 15.99491461957
-MASS_S = 31.9720711744
+from kmzcore.masses import MONOISOTOPIC
+
+MASS_C = MONOISOTOPIC["C"]
+MASS_H = MONOISOTOPIC["H"]
+MASS_N = MONOISOTOPIC["N"]
+MASS_O = MONOISOTOPIC["O"]
+MASS_S = MONOISOTOPIC["S"]
 
 @dataclass(frozen=True)
 class FormulaSettings:

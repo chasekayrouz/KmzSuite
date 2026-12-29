@@ -1,23 +1,27 @@
 """Narrow Agilent MassHunter ``.d`` reader for TOF/Q-TOF acquisitions.
 
 Clean-room decoding from the bundle's own files: ``MSScan.bin`` records are laid
-out from the bundle's ``MSScan.xsd``; ``MSProfile.bin`` blocks are raw LZF
-(MassHunter Acquisition B.0x) or run-length coded (10.x); flight times become m/z
+out from the bundle's ``MSScan.xsd``; ``MSProfile.bin`` blocks are raw DEFLATE
+(folders that name no version, from before MassHunter Acquisition B.05), raw LZF
+(B.05-B.09) or run-length coded (10.x, 11.0); flight times become m/z
 with ``MSMassCal.bin`` per-scan records or, without them, ``DefaultMassCal.xml``.
 Acquisitions without profile data are read from their ``MSPeak.bin`` centroids
 instead. Every spectrum with data must reproduce the stored TIC, base-peak
-intensity and base-peak m/z; an empty centroid block may carry a TIC only when the
+intensity and base-peak m/z (``_check_profile`` lists what those describe in older
+versions); an empty centroid block may carry a TIC only when the
 scans' blocks account for all of ``MSPeak.bin``. Anything else (triple quadrupole,
 ion mobility, unknown layouts) is refused. No vendor library or network access is used.
+Formats are recognised from the files themselves, never from a version number.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import mmap
 from pathlib import Path
 import re
 import struct
 import xml.etree.ElementTree as ET
+import zlib
 
 import numpy as np
 
@@ -32,7 +36,7 @@ except ImportError:
 ACCELERATED = _agilent is not None
 
 XS = "{http://www.w3.org/2001/XMLSchema}"
-XSD_TYPES = {"xs:int": "<i4", "xs:short": "<i2", "xs:long": "<i8", "xs:double": "<f8", "xs:float": "<f4"}
+XSD_TYPES = {"int": "<i4", "short": "<i2", "long": "<i8", "double": "<f8", "float": "<f4"}
 PROFILE, CENTROID = 1, 2
 # Run-length blocks: bytes 16-19 hold the point count in 24 bits under a 0x90 marker byte.
 RLE_MARKER = 0x90
@@ -108,9 +112,9 @@ def record_layout(xsd):
         children = [c for c in sequence if isinstance(c.tag, str)]
         require(all(c.tag == XS + "element" for c in children), f"Unsupported MSScan.xsd construct in {name}")
         for element in children:
-            require(repeated is None, "Unsupported MassHunter scan layout (fields follow the spectrum blocks); "
-                                      "acquisitions from older MassHunter versions are not supported")
-            ident, kind = element.get("name"), element.get("type")
+            require(repeated is None, "Unsupported MassHunter scan layout (fields follow the spectrum blocks)")
+            # MassHunter 11 writes its own types with a namespace prefix (mstns:SpectrumParamsType).
+            ident, kind = element.get("name"), (element.get("type") or "").rpartition(":")[2]
             if kind in XSD_TYPES:
                 require(element.get("maxOccurs") in (None, "1"), f"Unsupported repeated field {ident}")
                 out.append((prefix + ident, XSD_TYPES[kind]))
@@ -122,8 +126,8 @@ def record_layout(xsd):
                 require(inner is None, "Unsupported MSScan.xsd nesting")
                 out += nested
             else:
-                raise FormatError(f"Unsupported MassHunter scan layout (MSScan.xsd element {ident}); "
-                                  "acquisitions from older MassHunter versions are not supported")
+                raise FormatError("Unsupported MassHunter scan layout (MSScan.xsd declares "
+                                  f"{ident} as {element.get('type')})")
         return out, repeated
 
     fixed, block = fields("ScanRecordType")
@@ -142,10 +146,10 @@ def record_layout(xsd):
 def fit_layout(record, block, stride):
     """(layout, spectrum blocks, narrowed): fixed fields plus one to four blocks filling ``stride``.
 
-    MassHunter B.06's MSScan.xsd declares ChromScaleFactor as xs:double, but its records
+    Up to MassHunter B.06, MSScan.xsd declares ChromScaleFactor as xs:double, but the records
     hold a 4-byte float, which later schemas declare (xs:float). ``narrowed`` marks that
-    reading; the caller then requires every ChromScaleFactor to be exactly 1.0, as in
-    every B.06 record seen, so another four-byte disagreement is not mistaken for it.
+    reading; the caller then requires the factors to be ones MassHunter writes, so another
+    four-byte disagreement is not mistaken for it.
     """
     layouts = [(record, False)]
     field = record.fields.get("ChromScaleFactor")
@@ -282,8 +286,28 @@ def rle_decode(stream, start, count):
     return out
 
 
+def unpack(block, size):
+    """(bytes, encoding) of an LZF block or, in folders from before MassHunter B.05, a raw DEFLATE one."""
+    try:
+        if _agilent is None:
+            return lzf_decompress(block, size), "LZF"
+        try:
+            return _agilent.lzf_decompress(bytes(block), size), "LZF"
+        except ValueError as error:
+            raise FormatError(str(error)) from error
+    except FormatError as error:
+        stream = zlib.decompressobj(-zlib.MAX_WBITS)
+        try:
+            raw = stream.decompress(block, size + 1)
+        except zlib.error:
+            raw = b""
+        if len(raw) == size and stream.eof and not stream.unused_data:
+            return raw, "DEFLATE"
+        raise FormatError(f"Profile block is neither LZF nor DEFLATE data of the declared size ({error})") from error
+
+
 def is_run_length(block, points):
-    if len(block) < 24:
+    if len(block) < 20:
         return False
     word = struct.unpack_from("<I", block, 16)[0]
     return word >> 24 == RLE_MARKER and word & 0xffffff == points
@@ -291,11 +315,16 @@ def is_run_length(block, points):
 
 def decode_profile(block, points, uncompressed):
     """(x0, dx, int64 intensities) of one MSProfile.bin block."""
-    require(uncompressed == 16 + 4 * points, "Unsupported profile block size")
-    if is_run_length(block, points):
+    run_length = is_run_length(block, points)
+    # MassHunter 11 leaves the size at 0; a run-length block states its own point count.
+    require(uncompressed == 16 + 4 * points or (uncompressed == 0 and run_length), "Unsupported profile block size")
+    if run_length:
         x0, dx = struct.unpack_from("<dd", block)
-        start = -struct.unpack_from("<i", block, 20)[0]
         require(np.isfinite(x0) and np.isfinite(dx) and x0 > 0 and dx > 0, "Invalid run-length profile axis")
+        if len(block) == 20:  # no stream: a scan without signal
+            return x0, dx, np.zeros(points, dtype=np.int64)
+        require(len(block) >= 24, "Truncated run-length block")
+        start = -struct.unpack_from("<i", block, 20)[0]
         if _agilent is not None:
             try:
                 y = np.frombuffer(_agilent.rle_decode(bytes(block[24:]), start, points), dtype=np.int64)
@@ -304,15 +333,9 @@ def decode_profile(block, points, uncompressed):
         else:
             y = rle_decode(block[24:], start, points)
         return x0, dx, y
-    if _agilent is not None:
-        try:
-            raw = _agilent.lzf_decompress(bytes(block), uncompressed)
-        except ValueError as error:
-            raise FormatError(str(error)) from error
-    else:
-        raw = lzf_decompress(block, uncompressed)
+    raw, encoding = unpack(block, uncompressed)
     x0, dx = struct.unpack_from("<dd", raw)
-    require(np.isfinite(x0) and np.isfinite(dx) and x0 > 0 and dx > 0, "Invalid LZF profile axis")
+    require(np.isfinite(x0) and np.isfinite(dx) and x0 > 0 and dx > 0, f"Invalid {encoding} profile axis")
     return x0, dx, np.frombuffer(raw, dtype="<i4", offset=16).astype(np.int64)
 
 
@@ -358,8 +381,7 @@ class AgilentReader:
     def __init__(self, entry):
         self.entry = Path(entry).resolve()
         self.nominal_window_overhangs = {}
-        self._mapping = None
-        self._file = None
+        self._mapping = self._peaks = None
         try:
             self._load()
         except BaseException:
@@ -367,10 +389,9 @@ class AgilentReader:
             raise
 
     def close(self):
-        if self._mapping is not None and not self._mapping.closed:
-            self._mapping.close()
-        if self._file is not None:
-            self._file.close()
+        for mapping in (self._mapping, self._peaks):
+            if mapping is not None:
+                mapping.close()
 
     def __enter__(self):
         return self
@@ -393,7 +414,10 @@ class AgilentReader:
         require(files["MSTS.xml"] is not None, "MSTS.xml is missing")
         contents = _xml(files["Contents.xml"]) if files["Contents.xml"] is not None else None
         self.acquisition_software = (contents.findtext("AcqSoftwareVersion") or "").strip() if contents is not None else ""
-        record, block = record_layout(files["MSScan.xsd"])
+        try:
+            record, block = record_layout(files["MSScan.xsd"])
+        except FormatError as error:
+            raise FormatError(f"{error}; acquisition software: {self.acquisition_software or 'not recorded'}") from error
         data = files["MSScan.bin"].read_bytes()
         require(len(data) >= 0x5c, "Truncated MSScan.bin")
         header = struct.unpack_from("<I", data, 0x58)[0]
@@ -407,8 +431,11 @@ class AgilentReader:
         record, nblocks, narrowed = fit_layout(record, block, stride)
         layout = np.dtype(record.descr + [(f"block{i}", block) for i in range(nblocks)])
         self.records = records = np.frombuffer(data, layout, count=count, offset=header)
-        require(not narrowed or (records["ChromScaleFactor"] == 1).all(),
-                f"MSScan.bin record size {stride} does not match MSScan.xsd")
+        if narrowed:
+            # 1 in every MS1 record; MS/MS records may hold a larger factor, which does not apply to spectra.
+            factor = records["ChromScaleFactor"]
+            require(np.isfinite(factor).all() and (factor >= 1).all() and (factor[records["MSLevel"] == 1] == 1).all(),
+                    f"MSScan.bin record size {stride} does not match MSScan.xsd")
         blocks = [records[f"block{i}"] for i in range(nblocks)]
         self._calibrations(files, records)
         self._spectrum_file(files, acq)
@@ -470,23 +497,29 @@ class AgilentReader:
 
     def _spectrum_file(self, files, acq):
         """Map MSProfile.bin, or MSPeak.bin when the acquisition saved no profile data."""
-        path = files["MSProfile.bin"]
+        path, peaks = files["MSProfile.bin"], _child(acq, "MSPeak.bin")
+        # A header-only MSPeak.bin is a run in which no scan kept centroids.
+        has_peaks = peaks is not None and peaks.stat().st_size >= BLOCK_HEADER
         self.centroided = path is None or path.stat().st_size <= BLOCK_HEADER
         if self.centroided:
-            # A header-only MSPeak.bin is a run in which no scan kept centroids.
-            path = _child(acq, "MSPeak.bin")
-            require(path is not None and path.stat().st_size >= BLOCK_HEADER,
+            require(has_peaks,
                     "No spectra: the acquisition has neither profile (MSProfile.bin) nor centroid (MSPeak.bin) data")
             # List the centroid file as the spectral source instead of an empty profile file.
             self.files.pop("MSProfile.bin", None)
-            self.files["MSPeak.bin"] = path
+            self.files["MSPeak.bin"] = path = peaks
             self.limitations = CENTROID_LIMITATIONS
-        self._file = path.open("rb")
-        self._mapping = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
+        elif has_peaks:
+            self._peaks = self._map(peaks)
+        self._mapping = self._map(path)
+
+    @staticmethod
+    def _map(path):
+        with path.open("rb") as stream:
+            return mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
 
     def _parse(self, records, blocks):
         self.scans, self.experiments = [], []
-        experiments = {}
+        experiments, ends = {}, {}
         size = len(self._mapping)
         previous = -np.inf
         wanted = CENTROID if self.centroided else PROFILE
@@ -518,9 +551,14 @@ class AgilentReader:
                     tic, top = float(r["TIC"]), float(r["BasePeakValue"])
                     require(offset == 0, f"Centroid block out of bounds at {ident}")
                     require(np.isfinite([tic, top]).all() and 0 <= top <= tic, f"Invalid stored TIC at {ident}")
+            elif nbytes == 0:
+                # A scan without signal may store no profile block.
+                require(int(p["PointCount"]) == 0 and float(r["TIC"]) == 0 and float(r["BasePeakValue"]) == 0,
+                        f"{ident} stores no profile although its record reports signal")
             else:
                 require(BLOCK_HEADER <= offset and nbytes > 0 and offset + nbytes <= size,
                         f"Profile block out of bounds at {ident}")
+                require(int(p["PointCount"]) > 0, f"Profile block without points at {ident}")
             fields = records.dtype.names
             ce = float(r["CollisionEnergy"])
             if level == 1:
@@ -533,12 +571,13 @@ class AgilentReader:
                 require(np.isfinite(precursor) and precursor > 0, f"Missing precursor m/z at {ident}")
                 charge = int(r["ChargeState"]) if "ChargeState" in fields else 0
                 charge = charge if charge > 0 else None
-            if self.centroided:
+            if self.centroided or nbytes == 0:
                 # Centroid blocks hold the observed m/z range, not the acquisition range.
                 lower = upper = None
             else:
                 lower, upper = float(p["MinX"]), float(p["MaxX"])
                 require(0 < lower < upper, f"Invalid scan window at {ident}")
+                upper = self._window_end(p, int(r["CalibrationID"]), lower, upper, ends)
             key = (level, polarity, lower, upper, ce if level > 1 else None)
             if key not in experiments:
                 self.experiments.append(Experiment(level, polarity, lower, upper, 0.0, key[4], {}))
@@ -562,6 +601,19 @@ class AgilentReader:
                 ((b["SpectrumFormatID"] == PROFILE) & (b["ByteCount"] > 0)).any() for b in blocks)
         self._index = {id(s): i for i, s in enumerate(self.scans)}
 
+    def _window_end(self, profile, calibration_id, lower, upper, known):
+        """MaxX, or the end of the stored profile when MaxX lies far beyond it (some B.05 and older folders)."""
+        offset, size, points = (int(profile[name]) for name in ("SpectrumOffset", "ByteCount", "PointCount"))
+        key = (lower, upper, points, calibration_id)
+        if is_run_length(self._mapping[offset:offset + min(size, 20)], points):
+            return upper
+        if key not in known:
+            block = self._mapping[offset:offset + size]
+            x0, dx, _ = decode_profile(block, points, int(profile["UncompressedByteCount"]))
+            end = float(self.default_calibration[calibration_id].mz(x0 + dx * points))
+            known[key] = end if upper > 1.01 * end else upper
+        return known[key]
+
     def calibration(self, scan):
         if self.scan_calibration is not None:
             return self.scan_calibration[self._index[id(scan)]]
@@ -575,11 +627,76 @@ class AgilentReader:
         """Guarded (flight time, intensity) of every stored profile point or centroid."""
         if self.centroided:
             return self._centroids(scan)
+        if scan.size == 0:
+            return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.int64)
         x0, dx, y = decode_profile(self.block(scan), scan.points, scan.uncompressed)
         require(len(y) == scan.points, f"Profile point count disagrees at {scan.native_id}")
         require((y >= 0).all(), f"Negative profile intensity at {scan.native_id}")
         t = x0 + dx * np.arange(scan.points, dtype=np.float64)
-        self._check_summary(scan, t, y, BASE_PEAK_PPM)
+        self._check_profile(scan, x0, dx, t, y)
+        return t, y
+
+    def _check_profile(self, scan, x0, dx, t, y):
+        """The record's TIC and base peak must fit this profile in one of the ways MassHunter has stored them.
+
+        They describe the profile itself since B.06.01 SP1, and always for run-length blocks. Before that:
+        - B.05 and older, whose MaxX lies beyond the profile (later versions end exactly at it): the record
+          summarizes the scan's centroids or, when none are stored, counts one sample more than the profile;
+        - B.06.01 with centroids: the base-peak m/z was computed from the sample number, not the flight time.
+        """
+        error = self._summary_error(scan, t, y, BASE_PEAK_PPM)
+        if error is None:
+            return
+        record = self.records[self._index[id(scan)]]
+        blocks = {int(b["SpectrumFormatID"]): b for b in (record[n] for n in record.dtype.names if n.startswith("block"))}
+        profile, centroid = blocks[PROFILE], blocks.get(CENTROID) if self._peaks is not None else None
+        older = profile["MaxX"] > self.default_calibration[scan.calibration_id].mz(x0 + dx * (len(y) + 2))
+        if is_run_length(self.block(scan), scan.points):
+            fits = False
+        elif older and centroid is not None:
+            fits = self._centroids_fit(scan, centroid, profile, x0, dx, y)
+        elif older:
+            # The unstored sample resembles the end of the profile (at most 2.4 times its last 32 samples
+            # in the folders seen, a few counts after a zero tail).
+            extra = scan.tic - float(y.sum())
+            limit = min(scan.base_peak_intensity, 8 * max(float(y[-32:].max()), 16))
+            fits = (0 < extra <= limit and extra.is_integer()
+                    and self._summary_error(replace(scan, tic=scan.tic - extra), t, y, BASE_PEAK_PPM) is None)
+        else:
+            fits = centroid is not None and self._summary_error(scan, t / dx, y, BASE_PEAK_PPM) is None
+        require(fits, f"{error}. The folder is damaged, or its acquisition software "
+                      f"({self.acquisition_software or 'version not recorded'}) stores a form that is not supported")
+
+    def _centroids_fit(self, scan, centroid, profile, x0, dx, y):
+        """Whether the record summarizes the scan's stored centroids and the profile carries those centroids."""
+        if "MaxY" not in profile.dtype.names or float(profile["MaxY"]) != float(y.max()):
+            return False
+        offset, points = int(centroid["SpectrumOffset"]), int(centroid["PointCount"])
+        if points < 0 or int(centroid["ByteCount"]) != 12 * points:
+            return False
+        if points == 0:
+            return scan.tic == 0 and scan.base_peak_intensity == 0
+        if offset < BLOCK_HEADER or offset + 12 * points > len(self._peaks):
+            return False
+        t, heights = self._read_centroids(scan, self._peaks[offset:offset + 12 * points], points)
+        if self._summary_error(scan, t, heights, CENTROID_BASE_PEAK_PPM) is not None:
+            return False
+        nearest = np.rint((t - x0) / dx)
+        if nearest.min() < 0 or nearest.max() >= len(y):
+            return False
+        nearest = nearest.astype(np.int64)
+        # Signal within a sample of every centroid, and the tallest one's height within two samples of it:
+        # a parabola through three samples rises at most 1/8 above the highest.
+        signal = np.convolve(y > 0, np.ones(3, dtype=np.int64), "same") > 0
+        top = int(nearest[heights.argmax()])
+        return bool(signal[nearest].all()) and 1.125 * float(y[max(top - 2, 0):top + 3].max()) >= float(heights.max())
+
+    @staticmethod
+    def _read_centroids(scan, block, points):
+        t = np.frombuffer(block, "<f8", points)
+        y = np.frombuffer(block, "<f4", points, 8 * points).astype(np.float64)
+        require(np.isfinite(t).all() and np.isfinite(y).all() and (y >= 0).all(),
+                f"Invalid stored centroid at {scan.native_id}")
         return t, y
 
     def _centroids(self, scan):
@@ -587,33 +704,28 @@ class AgilentReader:
         if points == 0:
             # The instrument may store a TIC for a scan whose centroids it did not keep.
             return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
-        block = self.block(scan)
-        t = np.frombuffer(block, "<f8", points)
-        y = np.frombuffer(block, "<f4", points, 8 * points).astype(np.float64)
-        require(np.isfinite(t).all() and np.isfinite(y).all() and (y >= 0).all(),
-                f"Invalid stored centroid at {scan.native_id}")
-        try:
-            self._check_summary(scan, t, y, CENTROID_BASE_PEAK_PPM)
-        except FormatError as error:
-            if self.profile_referenced:
-                raise FormatError(f"{error} (MSProfile.bin is absent or empty although the scans "
-                                  "reference profile data)") from error
-            raise
+        t, y = self._read_centroids(scan, self.block(scan), points)
+        error = self._summary_error(scan, t, y, CENTROID_BASE_PEAK_PPM)
+        require(error is None, error if not self.profile_referenced else
+                f"{error} (MSProfile.bin is absent or empty although the scans reference profile data)")
         return t, y
 
-    def _check_summary(self, scan, t, y, tolerance_ppm):
-        """Decoded intensities must reproduce the stored TIC, base-peak intensity and base-peak m/z."""
+    def _summary_error(self, scan, t, y, tolerance_ppm):
+        """How intensities fail to reproduce the stored TIC, base-peak intensity and base-peak m/z, or None."""
         total, top = float(y.sum()), float(y.max()) if len(y) else 0.0
-        require(total == scan.tic, f"Decoded intensity sum disagrees with TIC: {scan.native_id}")
-        require(top == scan.base_peak_intensity, f"Decoded maximum disagrees with base peak intensity: {scan.native_id}")
+        if total != scan.tic:
+            return f"Decoded intensity sum {total:.17g} disagrees with TIC {scan.tic:.17g}: {scan.native_id}"
+        if top != scan.base_peak_intensity:
+            return f"Decoded maximum disagrees with base peak intensity: {scan.native_id}"
         if top > 0:
-            require(np.isfinite(scan.base_peak_mz) and scan.base_peak_mz > 0,
-                    f"Invalid stored base-peak m/z: {scan.native_id}")
+            if not (np.isfinite(scan.base_peak_mz) and scan.base_peak_mz > 0):
+                return f"Invalid stored base-peak m/z: {scan.native_id}"
             # The stored base-peak m/z uses the default calibration, before reference-mass adjustment.
-            at = t[y == y.max()]
-            mz = self.default_calibration[scan.calibration_id].mz(at)
+            mz = self.default_calibration[scan.calibration_id].mz(t[y == top])
             ppm = np.min(np.abs(mz - scan.base_peak_mz)) / scan.base_peak_mz * 1e6
-            require(ppm <= tolerance_ppm, f"Decoded base-peak m/z disagrees ({ppm:.3g} ppm): {scan.native_id}")
+            if not ppm <= tolerance_ppm:
+                return f"Decoded base-peak m/z disagrees ({ppm:.3g} ppm): {scan.native_id}"
+        return None
 
     def arrays(self, scan, framing=True):
         """Calibrated m/z and intensity; profile framing keeps one zero neighbour beside each signal run."""
@@ -649,7 +761,8 @@ class AgilentReader:
                 "limitations": self.limitations}
 
     def profile_encoding(self):
-        if not self.scans or self.centroided:
+        first = next((s for s in self.scans if s.size), None)
+        if first is None or self.centroided:
             return None
-        first = self.scans[0]
-        return "run-length" if is_run_length(self.block(first), first.points) else "LZF"
+        block = self.block(first)
+        return "run-length" if is_run_length(block, first.points) else unpack(block, first.uncompressed)[1]

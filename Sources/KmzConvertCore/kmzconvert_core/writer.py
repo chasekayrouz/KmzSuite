@@ -48,10 +48,13 @@ def user(parent, name, value):
     return ET.SubElement(parent, "userParam", name=name, value=str(value))
 
 
-def binary_array(parent, array, kind):
+def binary_array(parent, array, kind, *, production=False):
     integer = kind == "ms level"
     array = np.asarray(array, dtype="<i8" if integer else "<f8")
-    encoded = base64.b64encode(zlib.compress(array.tobytes())).decode("ascii")
+    if production:
+        encoded = bytes(native.deflate_base64(array)[0]).decode("ascii")
+    else:
+        encoded = base64.b64encode(zlib.compress(array.tobytes())).decode("ascii")
     parent.append(array_element(kind, str(len(encoded)), encoded))
 
 
@@ -233,11 +236,11 @@ def dad_id(dad, row):
     return f"sample={dad.sample_id} period=1 cycle={row+1} experiment=0"
 
 
-def dad_spectrum(dad, row, index):
+def dad_spectrum(dad, row, index, *, production=False):
     element = dad_element(dad, index, dad_id(dad, row), dad.rt_min[row])
     arrays = ET.SubElement(element, "binaryDataArrayList", count="2")
-    binary_array(arrays, dad.wavelength, "wavelength")
-    binary_array(arrays, dad.absorbance_mau[row] / 1000., "absorbance")
+    binary_array(arrays, dad.wavelength, "wavelength", production=production)
+    binary_array(arrays, dad.absorbance_mau[row] / 1000., "absorbance", production=production)
     return element
 
 
@@ -343,8 +346,9 @@ def spectrum(reader, scan, index, profile="full", mass_correction=None, *, spars
     e = spectrum_element(scan, reader.experiments[scan.experiment-1], index, len(mz), rt,
                          ref, None if check is None else canonical(check), getattr(reader, "centroided", False))
     arrays = ET.SubElement(e, "binaryDataArrayList", count="2")
-    binary_array(arrays, mz, "mz")
-    binary_array(arrays, intensity, "intensity")
+    production = native.production(reader)
+    binary_array(arrays, mz, "mz", production=production)
+    binary_array(arrays, intensity, "intensity", production=production)
     return e
 
 
@@ -590,7 +594,7 @@ def write_mzml(reader, destination, progress=None, *, profile="full", mass_corre
                 if i >= count:
                     if templates is not None:
                         return templates.dad_spectrum(i - count, i)
-                    element = dad_spectrum(dad, i - count, i)
+                    element = dad_spectrum(dad, i - count, i, production=native.production(reader))
                     return element.get("id"), tostring(element)
                 scan = reader.scans[i]
                 if templates is not None:
@@ -623,7 +627,7 @@ def write_mzml(reader, destination, progress=None, *, profile="full", mass_corre
             cv(tic, "MS:1000235", "total ion current chromatogram")
             arrays = ET.SubElement(tic, "binaryDataArrayList", count="3")
             for a, kind in [(times, "time"), (intensities, "intensity"), (levels, "ms level")]:
-                binary_array(arrays, a, kind)
+                binary_array(arrays, a, kind, production=native.production(reader))
             tic_offset = f.tell()
             emit(ET.tostring(tic, encoding="utf-8") + b"\n")
             emit(b'</chromatogramList>\n</run>\n</mzML>\n')

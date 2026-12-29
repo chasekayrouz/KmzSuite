@@ -554,3 +554,37 @@ def test_pca_empty_plot_and_equal_total_color_scales(app,tmp_path):
             assert tab._scatter.norm.vmin<6<tab._scatter.norm.vmax
         else:
             assert tab._scatter is None and not tab.color_axes.get_visible()
+
+
+def test_mzml_added_in_the_app_gives_the_engine_result(app,tmp_path,monkeypatch):
+    truth=[Truth('a',200.,1.,(9000.,600.)),Truth('b',300.,1.5,(8000.,0.))]
+    paths=[write_run(tmp_path/f'{i}.mzML',truth,sample=i,noise=0.,rt_stop=2.) for i in range(2)]
+    window=MainWindow(history=tmp_path/'history')
+    monkeypatch.setattr(window,'_can_replace_result',lambda:True)
+    window.analysis_settings=Settings(alignment='none')
+    try:
+        window.open_paths([*paths,paths[0]]);until(lambda:not window.busy)
+        assert [(s.path,s.sample_id) for s in window.inputs]==[(p.resolve(),None) for p in paths]
+        assert [window.queue.item(i).text() for i in range(2)]==['0.mzML\nmzML','1.mzML\nmzML']
+        window.start_analysis();until(lambda:not window.busy)
+        expected=payload(analyze(paths,Settings(alignment='none')))['analysis'];actual=payload(window.result)['analysis']
+        for value in (expected,actual):
+            for name in ('analysis_id','created_utc','elapsed_seconds'):value.pop(name)
+        assert actual==expected and actual['features']
+        assert [(s.path,s.sample_id) for s in window.inputs]==[(p.resolve(),None) for p in paths]
+    finally:window.close();until(lambda:window.runtime.closed)
+
+
+def test_unsupported_mzml_is_refused_by_name_before_analysis(app,tmp_path,monkeypatch):
+    # A marked file whose processing steps were renumbered by another program: no longer recognised for rendering.
+    path=write_run(tmp_path/'run.sp.mzML',[Truth('a',200.,1.,(9000.,))],noise=0.,rt_stop=2.)
+    method='<dataProcessingList count="1"><dataProcessing id="p"><processingMethod order="7" softwareRef="s"><userParam value="sparse-profile" name="KmzSuite representation"/></processingMethod></dataProcessing></dataProcessingList><!-- '+'x'*5_000_000+' -->'
+    text=path.read_text();assert text.count('<run ')==1;path.write_text(text.replace('<run ',method+'<run '))
+    messages=[];monkeypatch.setattr(QMessageBox,'warning',lambda *args:messages.append(args[2]))
+    window=MainWindow(history=tmp_path/'history')
+    try:
+        window.open_paths([path]);until(lambda:not window.busy)
+        assert not window.inputs and messages==['run.sp.mzML: Sparse Profile input is not qualified for KmzCoMet; use Full Profile']
+        other=tmp_path/'notes.txt';other.write_text('x');window.open_paths([other])
+        assert messages[-1]=='Choose WIFF or mzML files, or one saved .kmzcomet analysis' and not window.inputs
+    finally:window.close();until(lambda:window.runtime.closed)

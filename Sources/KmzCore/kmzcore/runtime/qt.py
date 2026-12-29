@@ -5,7 +5,7 @@ import os
 
 from PySide6.QtCore import QEvent, QObject, QSettings, QThread, QTimer, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from kmzcore.runtime import IDENTITIES, resource_path
 from kmzcore.version import __version__, about_text
@@ -93,6 +93,20 @@ class DocumentApplication(QApplication):
         return super().event(event)
 
 
+def save_path(parent, title, start, filters, suffix):
+    """Ask where to save. The dialog confirms replacing only the name as typed, not with its added suffix."""
+    path, _filter = QFileDialog.getSaveFileName(parent, title, start, filters)
+    if not path or path.lower().endswith(suffix):
+        return path
+    path += suffix
+    if os.path.lexists(path) and QMessageBox.question(
+            parent, title, f'“{Path(path).name}” already exists. Do you want to replace it?',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+        return ''
+    return path
+
+
 class Job(QObject):
     """Own worker and thread until wait(0) proves all execution has ended.
 
@@ -144,6 +158,8 @@ class Job(QObject):
     def succeeded(self, result):
         if self.accepts():
             self.success(result)
+        else:
+            self.cancelled()  # The worker finished before it saw the request.
 
     @Slot(str)
     def failed(self, message):

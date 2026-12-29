@@ -174,14 +174,10 @@ def _unit_mzml():
         if "_UnitMzML" not in globals():
             from pyteomics import mzml
 
-            class _UnitMzML(mzml.MzML):
-                """Keep optical array units that pyteomics otherwise discards on decoding."""
-                def _handle_binary(self, info, **kwargs):
-                    units = {f"{name} unit": getattr(info[name], "unit_info", None)
-                             for name in ("wavelength array", "intensity array") if name in info}
-                    result = super()._handle_binary(info, **kwargs)
-                    result.update(units)
-                    return result
+            from kmzcore.mzml_binary import BinaryArrays
+
+            class _UnitMzML(BinaryArrays, mzml.MzML):
+                """Keep optical array units and decode from accession-based declarations."""
 
             globals()["_UnitMzML"] = _UnitMzML
         return globals()["_UnitMzML"]

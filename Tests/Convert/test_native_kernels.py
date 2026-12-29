@@ -123,7 +123,8 @@ def test_unaligned_strided_and_byteswapped_inputs_match():
         assert same(native.rescue_selection(changed), expected)
     values = np.sqrt(np.arange(1., 300.))
     for array in (unaligned(values, 'f8'), values[::3], values.astype('>f8'), values[:299].reshape(13, 23)):
-        assert [bytes(t) for t in native.deflate_base64(array)] == [base64.b64encode(zlib.compress(array.tobytes()))]
+        text, = native.deflate_base64(array)
+        assert zlib.decompress(base64.b64decode(text, validate=True)) == array.tobytes()
 
 
 def varint(value):

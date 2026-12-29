@@ -6,12 +6,14 @@ import hashlib
 from pathlib import Path
 import xml.etree.ElementTree as ET
 from unittest.mock import patch
+from compression import zstd
 import zlib
 import base64
 
 from lxml import etree
 import numpy as np
 
+from kmzcore.mzml_binary import SHUFFLED, ZLIB, ZSTD, read_groups, resolve
 from kmzconvert_core import writer
 from kmzconvert_core.reference import read_arrays, NS
 from scripts.benchmarks.ms1_algorithms import guard_indices
@@ -82,6 +84,7 @@ def filter_profile_mzml(source, destination, guards):
     The experimental processing marker explicitly disclaims quantitative use.
     """
     destination = Path(destination)
+    groups = read_groups(source)
     digest = hashlib.sha1()
     offsets = {"spectrum": [], "chromatogram": []}
     with _exclusive_output(destination) as output:
@@ -100,17 +103,22 @@ def filter_profile_mzml(source, destination, guards):
             if tag == "spectrum":
                 level = element.find(NS + 'cvParam[@accession="MS:1000511"]')
                 if level is not None and level.get("value") == "1":
-                    arrays = read_arrays(element)
+                    arrays = read_arrays(element, groups)
                     indices = guard_indices(arrays["intensity"], guards=guards)
                     element.set("defaultArrayLength", str(len(indices)))
                     for binary in element.findall(".//" + NS + "binaryDataArray"):
-                        accessions = {p.get("accession") for p in binary.findall(NS + "cvParam")}
-                        kind = "mz" if "MS:1000514" in accessions else "intensity" if "MS:1000515" in accessions else None
+                        spec = resolve(binary, groups, element.get("id"))
+                        kind = {"m/z array": "mz", "intensity array": "intensity"}.get(spec.name)
                         if kind is None:
                             raise ValueError("Aligned auxiliary spectrum arrays require a separate qualification")
-                        raw = arrays[kind][indices].tobytes()
-                        if "MS:1000574" in accessions:
+                        values = arrays[kind][indices]
+                        raw = values.tobytes()
+                        if spec.codec == ZLIB:
                             raw = zlib.compress(raw)
+                        elif spec.codec in (ZSTD, SHUFFLED):
+                            if spec.codec == SHUFFLED:
+                                raw = values.view(np.uint8).reshape(-1, values.itemsize).T.tobytes()
+                            raw = zstd.compress(raw)
                         encoded = base64.b64encode(raw).decode()
                         binary.set("encodedLength", str(len(encoded)))
                         if "arrayLength" in binary.attrib:

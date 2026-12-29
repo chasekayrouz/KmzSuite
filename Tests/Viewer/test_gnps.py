@@ -85,9 +85,9 @@ def test_selected_ion_overrides_isolation_and_filters_before_decode(tmp_path, mo
     import kmz2viewer.index as index
     decoded = []
     decode = index._decode_arrays
-    def track(block):
+    def track(block, *args):
         decoded.append(block)
-        return decode(block)
+        return decode(block, *args)
     monkeypatch.setattr(index, "_decode_arrays", track)
     matches = matching_scans(path, mass, 2., 1)
     assert [s.rt_min for s in matches] == [2.2, 2.3, 20.]

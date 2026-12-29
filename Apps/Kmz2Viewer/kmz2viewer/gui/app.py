@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from threading import Event
+
 from kmzcore.plot_paint import finish_pending
 from kmzcore.theme import apply_theme
 
-from kmzcore.runtime.qt import WindowRuntime
+from kmzcore.runtime.qt import WindowRuntime, save_path
 
-from PySide6.QtCore import QEvent, QSortFilterProxyModel, Qt, QThread
+from PySide6.QtCore import QEvent, QObject, QSortFilterProxyModel, Qt, QThread, Signal
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -27,13 +31,15 @@ from PySide6.QtWidgets import (
 )
 
 from kmz2viewer.differences import SpectrumAnalysis, analyze_spectrum
-from kmz2viewer.filter import ScanFilter, apply_filter
+from kmz2viewer.filter import MAX_ION_RULES, ScanFilter, apply_filter
 from kmz2viewer.formula import FormulaIndex, FormulaSettings
 from kmz2viewer.gui.dialogs import FormulaDialog
 from kmz2viewer.gui.spectrum import SpectrumView
 from kmz2viewer.gui.table import ScanTable, ScanTableModel
+from kmz2viewer.mgf import ExportSummary, write_mgf
 from kmz2viewer.model import Library, Ms2Scan
 from kmz2viewer.workers import LoadWorker
+from kmzcore.cancel import Cancelled
 
 
 class MainWindow(QMainWindow):
@@ -61,13 +67,27 @@ class MainWindow(QMainWindow):
         self.precursor_tol = self._tolerance(20.0)
         self.precursor_unit = self._unit_box()
         self.fragment = QLineEdit()
-        self.fragment.setPlaceholderText("132.0760")
+        self.fragment.setPlaceholderText("132.0760, 85.0290")
         self.fragment_tol = self._tolerance(20.0)
         self.fragment_unit = self._unit_box()
+        self.neutral_loss = QLineEdit()
+        self.neutral_loss.setPlaceholderText("18.0106, 162.0528")
+        self.neutral_loss.setAccessibleName("Neutral loss")
+        self.neutral_loss.setToolTip(
+            "A peak at the stored precursor m/z minus each value, within the fragment tolerance.\n"
+            "This is a difference of stored m/z values. It is not scaled by charge."
+        )
+        self.ion_match = QComboBox()
+        self.ion_match.addItem("Match all", False)
+        self.ion_match.addItem("Match any", True)
+        self.ion_match.setAccessibleName("Match all or any listed ion")
+        self.ion_match.setToolTip("Whether a scan needs every listed fragment and neutral loss, or any one of them.")
         self.fragment_percent = QDoubleSpinBox()
         self.fragment_percent.setRange(0.0, 100.0)
         self.fragment_percent.setDecimals(1)
         self.fragment_percent.setSuffix(" %")
+        for widget in (self.fragment_tol, self.fragment_unit, self.fragment_percent):
+            widget.setToolTip("Applies to every listed fragment and neutral loss.")
         self.rt_min = QLineEdit()
         self.rt_min.setPlaceholderText("min")
         self.rt_max = QLineEdit()
@@ -80,7 +100,12 @@ class MainWindow(QMainWindow):
         filters = QGroupBox("Filters")
         form = QFormLayout(filters)
         form.addRow("Precursor m/z", self._row(self.precursor, self.precursor_tol, self.precursor_unit))
-        form.addRow("Fragment m/z", self._row(self.fragment, self.fragment_tol, self.fragment_unit))
+        fragment_row = self._row(self.fragment, self.fragment_tol, self.fragment_unit)
+        # The combo spans the tolerance and unit columns above it, so the entry fields line up.
+        self.ion_match.setFixedWidth(self.fragment_tol.sizeHint().width() + fragment_row.layout().spacing()
+                                     + self.fragment_unit.sizeHint().width())
+        form.addRow("Fragment m/z", fragment_row)
+        form.addRow("Neutral loss", self._row(self.neutral_loss, self.ion_match))
         form.addRow("Fragment ≥ % base peak", self.fragment_percent)
         form.addRow("RT min (min)", self.rt_min)
         form.addRow("RT max (min)", self.rt_max)
@@ -93,6 +118,8 @@ class MainWindow(QMainWindow):
         self.proxy.setSortRole(Qt.ItemDataRole.UserRole)
         self.table = ScanTable()
         self.table.setModel(self.proxy)
+        # Several rows can be chosen for export; the current row is still the one that opens.
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.open_requested.connect(self.open_selected)
         self.table.selectionModel().selectionChanged.connect(lambda *_: self._sync_actions())
         self.table.horizontalHeader().setStretchLastSection(True)
@@ -105,6 +132,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(center)
 
         self.spectrum = SpectrumView()
+        self.proxy.layoutChanged.connect(lambda *_: self._refresh_navigation())  # Sorting moves the current row.
         self.spectrum.previous_requested.connect(lambda: self._step_spectrum(-1))
         self.spectrum.next_requested.connect(lambda: self._step_spectrum(1))
         self.spectrum.settings_requested.connect(self.edit_formula_settings)
@@ -171,6 +199,12 @@ class MainWindow(QMainWindow):
         file_menu = self.menuBar().addMenu("File")
         file_menu.addAction(self.open_action)
         file_menu.addAction(self.clear_action)
+        # Two items, because opening a scan also selects it.
+        self.export_selected_action = QAction("Export Selected MS/MS as MGF…", self)
+        self.export_selected_action.triggered.connect(lambda: self.export_dialog(selected=True))
+        self.export_shown_action = QAction("Export All Shown MS/MS as MGF…", self)
+        self.export_shown_action.triggered.connect(lambda: self.export_dialog(selected=False))
+        file_menu.addActions([self.export_selected_action, self.export_shown_action])
         file_menu.addSeparator()
         self.cancel_action = QAction("Cancel loading", self)
         self.cancel_action.triggered.connect(lambda: self.runtime.cancel())
@@ -191,6 +225,8 @@ class MainWindow(QMainWindow):
             self.fragment,
             self.fragment_tol,
             self.fragment_unit,
+            self.neutral_loss,
+            self.ion_match,
             self.fragment_percent,
             self.rt_min,
             self.rt_max,
@@ -231,6 +267,7 @@ class MainWindow(QMainWindow):
         self.runtime.request(paths)
 
     def _open_paths_now(self, paths: list[str]) -> None:
+        self.cancel_action.setText("Cancel loading")
         self.runtime.start(LoadWorker(paths), self._on_loaded)
 
     def load_paths_sync(self, paths: list[str]) -> list[str]:
@@ -252,20 +289,56 @@ class MainWindow(QMainWindow):
         self._apply_filters()
         return errors
 
+    def export_scans(self, *, selected: bool) -> list[Ms2Scan]:
+        """The selected rows or every shown row, in displayed order."""
+        rows = (sorted(index.row() for index in self.table.selectionModel().selectedRows()) if selected
+                else range(self.proxy.rowCount()))
+        return [self.model.scan_at(self.proxy.mapToSource(self.proxy.index(row, 0)).row()) for row in rows]
+
+    def export_dialog(self, *, selected: bool) -> None:
+        scans = self.export_scans(selected=selected)
+        if not scans or self._busy or self.runtime.closing:
+            return
+        noun = "spectrum" if len(scans) == 1 else "spectra"
+        which = f"{len(scans)} selected" if selected else f"all {len(scans)} shown"
+        title = f"Export {which} MS/MS {noun} as MGF"
+        files = {scan.file_name for scan in scans}
+        name = Path(files.pop()).stem if len(files) == 1 else "MS2 spectra"
+        # macOS save panels may not show their title.
+        self.statusBar().showMessage(title + "…")
+        path = save_path(self, title, str(Path(self.runtime.directory) / f"{name}.mgf"),
+                         "Mascot generic format (*.mgf)", ".mgf")
+        if not path or self.runtime.closing:
+            self.statusBar().clearMessage()
+        elif self._busy:  # Finder can deliver a file while the panel is open.
+            QMessageBox.information(self, "Export MS/MS as MGF",
+                                    "Files are still loading, so nothing was exported. Try again when loading has finished.")
+        else:
+            self.export_mgf(scans, path)
+
+    def export_mgf(self, scans: list[Ms2Scan], path: str) -> None:
+        self.runtime.start(_ExportWorker(scans, path), lambda summary: self._on_exported(summary, path))
+        self.cancel_action.setText("Cancel export")
+
+    def _on_exported(self, summary: ExportSummary, path: str) -> None:
+        message = summary.message(Path(path).name)
+        self.statusBar().showMessage(message)
+        if not summary.written or summary.no_precursor or summary.no_peaks:
+            QMessageBox.information(self, "Export MS/MS as MGF", message)
+
     def clear_files(self) -> None:
         self.runtime.cancel()
         self.runtime.opened.clear()
         self.library.clear()
         self._analysis_cache.clear()
         self._shown_key = None
-        self.spectrum.caption.setText("Open a row to inspect an MS2 scan.")
-        self.spectrum.detail.setText("")
-        self.spectrum.plot.clear()
+        self.spectrum.clear()
         self._apply_filters()
 
     def clear_filters(self) -> None:
-        for box in (self.precursor, self.fragment, self.rt_min, self.rt_max):
+        for box in (self.precursor, self.fragment, self.neutral_loss, self.rt_min, self.rt_max):
             box.clear()
+        self.ion_match.setCurrentIndex(0)
         self.precursor_tol.setValue(20.0)
         self.fragment_tol.setValue(20.0)
         self.precursor_unit.setCurrentIndex(0)
@@ -275,8 +348,12 @@ class MainWindow(QMainWindow):
 
     def _apply_filters(self) -> None:
         spec, note = _read_filter(self)
-        self.filter_note.setText(note)
         self._matches = apply_filter(self.library.scans, spec)
+        charged = sum(bool(spec.neutral_loss) and scan.charge is not None and abs(scan.charge) > 1 for scan in self._matches)
+        if charged:
+            scans = "1 shown scan states" if charged == 1 else f"{charged} shown scans state"
+            note = f"{note} {scans} a charge above 1; there the m/z difference is not a neutral mass.".strip()
+        self.filter_note.setText(note)
         self.model.set_rows(self._matches)
         self._update_count()
         self._sync_actions()
@@ -425,6 +502,8 @@ class MainWindow(QMainWindow):
     def _sync_actions(self) -> None:
         self.open_spectrum_action.setEnabled(self.current_scan() is not None and not self._busy)
         self.clear_action.setEnabled(bool(self.library.scans) and not self._busy)
+        self.export_selected_action.setEnabled(self.table.selectionModel().hasSelection() and not self._busy)
+        self.export_shown_action.setEnabled(bool(self._matches) and not self._busy)
 
     def event(self, event) -> bool:
         if event.type() == QEvent.Type.UpdateRequest:
@@ -444,28 +523,52 @@ def _optional_float(text: str) -> tuple[float | None, str]:
     try:
         return float(raw), ""
     except ValueError:
-        return None, f"Could not read '{raw}'."
+        return None, f"could not read '{raw}'."
+
+
+def _number_list(text: str, name: str, *, positive: bool = False) -> tuple[tuple[float, ...], str]:
+    """Comma-separated values of one field. An unreadable field is ignored and explained."""
+    if not text.strip():
+        return (), ""
+    values = []
+    for token in (part.strip() for part in text.split(",")):
+        try:
+            values.append(float(token))
+        except ValueError:
+            unread = f"could not read '{token}'" if token else "there is an empty entry"
+            return (), f"{name}: {unread}. Use commas between values."
+    if positive and not all(0 < value < float("inf") for value in values):
+        return (), f"{name}: values must be greater than 0."
+    return tuple(values), ""
 
 
 def _read_filter(window: MainWindow) -> tuple[ScanFilter, str]:
     notes = []
     precursor, note = _optional_float(window.precursor.text())
     if note:
-        notes.append("Precursor m/z " + note)
-    fragment, note = _optional_float(window.fragment.text())
+        notes.append("Precursor m/z: " + note)
+    fragments, note = _number_list(window.fragment.text(), "Fragment m/z")
     if note:
-        notes.append("Fragment m/z " + note)
+        notes.append(note)
+    losses, note = _number_list(window.neutral_loss.text(), "Neutral loss", positive=True)
+    if note:
+        notes.append(note)
+    if len(fragments) + len(losses) > MAX_ION_RULES:
+        fragments = losses = ()
+        notes.append(f"Fragment m/z and Neutral loss: use at most {MAX_ION_RULES} values together.")
     rt_min, note = _optional_float(window.rt_min.text())
     if note:
-        notes.append("RT min " + note)
+        notes.append("RT min: " + note)
     rt_max, note = _optional_float(window.rt_max.text())
     if note:
-        notes.append("RT max " + note)
+        notes.append("RT max: " + note)
     spec = ScanFilter(
         precursor_mz=precursor,
         precursor_tolerance=float(window.precursor_tol.value()),
         precursor_unit=window.precursor_unit.currentData(),
-        fragment_mz=fragment,
+        fragment_mz=fragments,
+        neutral_loss=losses,
+        match_any=window.ion_match.currentData(),
         fragment_tolerance=float(window.fragment_tol.value()),
         fragment_unit=window.fragment_unit.currentData(),
         fragment_min_percent=float(window.fragment_percent.value()),
@@ -473,6 +576,37 @@ def _read_filter(window: MainWindow) -> tuple[ScanFilter, str]:
         rt_max=rt_max,
     )
     return spec, " ".join(notes)
+
+
+class _ExportWorker(QObject):
+    progress = Signal(int, int, str)
+    succeeded = Signal(object)
+    failed = Signal(str)
+    cancelled = Signal()
+    finished = Signal()
+
+    def __init__(self, scans: list[Ms2Scan], path: str) -> None:
+        super().__init__()
+        self.scans = scans
+        self.path = path
+        self._cancel = Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self) -> None:
+        message = f"Exporting {Path(self.path).name}"
+        try:
+            self.succeeded.emit(write_mgf(
+                self.path, self.scans, is_cancelled=self._cancel.is_set,
+                on_progress=lambda done: self.progress.emit(done, len(self.scans), message),
+            ))
+        except Cancelled:
+            self.cancelled.emit()
+        except Exception as exc:
+            self.failed.emit(str(exc))
+        finally:
+            self.finished.emit()
 
 
 class _DropFilter:

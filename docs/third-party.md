@@ -17,6 +17,13 @@ OpenARaw (`github.com/Sigilweaver/OpenARaw`,
 and checked against each acquisition's own schema and stored summaries. No code
 from either project is included.
 
+KmzConvert compresses spectra with libdeflate 1.26 (MIT, copyright 2016 Eric Biggers,
+copyright 2024 Google LLC). Only its compression sources are included, unmodified,
+under `Sources/KmzConvertCore`, with their license, source commit and file hashes.
+They write ordinary zlib data. Zstandard-compressed mzML is read with the Zstandard
+library built into the Python runtime (BSD license, copyright Meta Platforms, Inc. and
+affiliates), whose notice is in `resources/licenses/Zstandard-LICENSE.txt`.
+
 Python runtime dependencies retain their installed notices. Build-time asset
 collection includes distribution metadata, available license files, CPython's
 license and explicit Qt/PySide LGPL/GPL terms. Viewer scientific dependencies are

@@ -59,7 +59,7 @@ class MainWindow(QMainWindow):
         return action
 
     def _build_ui(self):
-        self.add_action = self._action('Add WIFF Files…',self.choose_inputs,QKeySequence.StandardKey.Open)
+        self.add_action = self._action('Add Files…',self.choose_inputs,QKeySequence.StandardKey.Open)
         self.run_action = self._action('Run Analysis',self.start_analysis,'Ctrl+R')
         self.cancel_action = self._action('Cancel',self.cancel)
         self.past_action = self._action('Past Analyses…',self.choose_history,'Ctrl+Shift+O')
@@ -98,14 +98,14 @@ class MainWindow(QMainWindow):
         holder = QWidget(); layout = QVBoxLayout(holder)
         layout.addWidget(self.queue)
         buttons = QHBoxLayout();buttons.addWidget(self.remove_button);buttons.addWidget(self.clear_button);layout.addLayout(buttons)
-        self.input_note = QLabel('Drop WIFF files here or use Add WIFF Files. Drag entries to reorder; the first is the RT reference.')
+        self.input_note = QLabel('Drop WIFF or mzML files here or use Add Files. Drag entries to reorder; the first is the RT reference.')
         self.input_note.setWordWrap(True);layout.addWidget(self.input_note)
         self.dock = QDockWidget('Input Acquisitions',self);self.dock.setObjectName('inputs');self.dock.setWidget(holder)
         self.dock.setMinimumWidth(240);self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea,self.dock)
         analysis.addAction(self.dock.toggleViewAction())
 
         center = QWidget();layout = QVBoxLayout(center);layout.setContentsMargins(10,10,10,8)
-        self.summary = QLabel('Add WIFF acquisitions to start, or reopen a saved analysis.');self.summary.setWordWrap(True);layout.addWidget(self.summary)
+        self.summary = QLabel('Add WIFF or mzML files to start, or reopen a saved analysis.');self.summary.setWordWrap(True);layout.addWidget(self.summary)
         filters = QHBoxLayout()
         self.search = QLineEdit();self.search.setPlaceholderText('Find feature ID, m/z or RT');self.search.textChanged.connect(self.apply_filters)
         filters.addWidget(self.search,2)
@@ -290,8 +290,8 @@ class MainWindow(QMainWindow):
             self._worker.cancel();self.statusBar().showMessage('Cancelling… waiting for the current operation to finish.')
 
     def choose_inputs(self):
-        paths,_ = QFileDialog.getOpenFileNames(self,'Add WIFF Acquisitions',self.preferences.value('lastDirectory',str(Path.home())),
-                                               'SCIEX acquisitions (*.wiff *.wiff2)')
+        paths,_ = QFileDialog.getOpenFileNames(self,'Add Files',self.preferences.value('lastDirectory',str(Path.home())),
+                                               'Acquisitions (*.wiff *.wiff2 *.mzML *.mzml)')
         self.open_paths(paths)
 
     def open_paths(self, paths):
@@ -309,15 +309,20 @@ class MainWindow(QMainWindow):
                 if len(converted)!=1:raise ValueError('Open one saved analysis at a time')
                 if not self._can_replace_result():return
                 self._start(load_worker(converted[0]),self._completed,'open');return
-            if any(p.suffix.lower() not in {'.wiff','.wiff2'} for p in converted):
-                raise ValueError('Choose WIFF acquisitions or a saved .kmzcomet analysis')
+            if any(p.suffix.lower() not in {'.wiff','.wiff2','.mzml'} for p in converted):
+                raise ValueError('Choose WIFF or mzML files, or one saved .kmzcomet analysis')
             def inspect(worker):
+                from kmzcomet.reader import require_supported
                 from kmzconvert_core.samples import list_samples
                 entries=[]
                 for path in converted:
                     worker.checkpoint()
                     worker.progress.emit('Reading input metadata: '+path.name)
-                    entries.append((path,[s.id for s in list_samples(path)]))
+                    if path.suffix.lower()=='.mzml':
+                        try:require_supported(path)
+                        except ValueError as error:raise ValueError(f'{path.name}: {error}') from error
+                        entries.append((path,[None]))
+                    else:entries.append((path,[s.id for s in list_samples(path)]))
                 worker.checkpoint();return entries
             self._start(Worker(inspect),self._add_inspected,'inputs')
             self.preferences.setValue('lastDirectory',str(converted[0].parent))
@@ -349,7 +354,8 @@ class MainWindow(QMainWindow):
     def _refresh_queue(self):
         self.queue.clear()
         for source in self.inputs:
-            item=QListWidgetItem(f'{source.path.name}\nStored sample {source.sample_id}')
+            kind='mzML' if source.sample_id is None else f'Stored sample {source.sample_id}'
+            item=QListWidgetItem(f'{source.path.name}\n{kind}')
             item.setToolTip(str(source.path));item.setData(Qt.ItemDataRole.UserRole,source);self.queue.addItem(item)
         self._sync()
 

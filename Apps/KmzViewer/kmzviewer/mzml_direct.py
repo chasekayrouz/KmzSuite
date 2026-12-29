@@ -1,25 +1,23 @@
 """Exact direct decoding of plainly written mzML spectra.
 
-pyteomics remains the reference reader. This module reproduces its spectrum byte
-index and, for spectra written in a strict, recognised markup subset, the result of
-its array decoding: strict base64, zlib or no compression, and native
-``numpy.frombuffer``. Any other markup, value or failure returns ``None``, so the
-caller uses pyteomics unchanged, including its errors. So do pyteomics or NumPy
-versions other than those qualified. Decoding is thread-safe.
+The direct and pyteomics readers share the suite's array declarations. For
+ordinary zlib and uncompressed arrays the direct path can also use the native
+base64 decoder. Other markup, failures and unqualified versions fall back to
+pyteomics with the same array checks. Decoding is thread-safe.
 """
 
 from __future__ import annotations
 
-import binascii
 import os
 import re
 import threading
-import zlib
+import xml.etree.ElementTree as ET
 from bisect import bisect_right
 from collections import OrderedDict
 
 import numpy as np
 
+from kmzcore.mzml_binary import NONE, ZLIB, resolve
 from kmzcore.qualified import qualified
 
 try:  # Optional native helpers; see _native.c.
@@ -69,9 +67,6 @@ _ATTRIBUTE_NAMES = {name.decode() for name in _INTEGERS} | {
 _OPTICAL = {"absorption spectrum", "PDA spectrum"}
 _RESERVED = {"m/z array", "intensity array", "wavelength array",
              "intensity array unit", "wavelength array unit"} | _STRUCTURAL
-_DTYPES = {"32-bit float": np.float32, "64-bit float": np.float64,
-           "32-bit integer": np.int32, "64-bit integer": np.int64}
-_COMPRESSION = {"zlib compression", "no compression"}
 _UNIT_ARRAYS = {"wavelength array", "intensity array"}
 _ARRAY_ATTRS = {b"encodedLength", b"arrayLength", b"dataProcessingRef"}
 # libxml2 rejects text nodes over 10,000,000 bytes without pyteomics' huge_tree.
@@ -365,6 +360,7 @@ class DirectSpectra:
         self._fd = os.open(path, os.O_RDONLY)
         self._params: dict[bytes, tuple | None] = {}
         self._plain: dict[bytes, bool] = {}
+        self._declarations = {}
 
     def close(self) -> None:
         if self._fd >= 0:
@@ -421,7 +417,7 @@ class DirectSpectra:
         if open_tags:
             return None
         count = attrs.get(b"defaultArrayLength")
-        return self._arrays(data, listed, spectrum, int(count) if count is not None else 0)
+        return self._arrays(data, listed, spectrum, int(count)) if count is not None else None
 
     def _arrays(self, data: bytes, at: int, spectrum: dict, count: int) -> dict | None:
         tag = _TAG.match(data, at)
@@ -444,7 +440,7 @@ class DirectSpectra:
             attrs = _attributes(blob)
             if attrs is None or set(attrs) - _ARRAY_ATTRS:
                 return None
-            at = self._array(data, at, spectrum, count)
+            at = self._array(data, at, spectrum, int(attrs.get(b"arrayLength", count)))
             if at is None:
                 return None
         if name != b"binaryDataArrayList" or blob or empty:
@@ -455,58 +451,65 @@ class DirectSpectra:
         return spectrum
 
     def _array(self, data: bytes, at: int, spectrum: dict, count: int) -> int | None:
-        dtype = compression = array = None
-        while True:
-            tag = _TAG.match(data, at)
-            if tag is None:
-                return None
-            closing, name, blob, empty = tag.groups()
-            at = tag.end()
-            if name == b"binary" and not (closing or blob or empty):
-                break
-            param = self._param(blob) if name == b"cvParam" and empty and not closing else None
-            if param is None:
-                return None
-            label, blank, unit = param
-            if label in _DTYPES and dtype is None:
-                dtype = _DTYPES[label]
-            elif label in _COMPRESSION and compression is None:
-                compression = label
-            elif label.endswith(" array") and label != "non-standard data array" and blank and array is None:
-                array = label, unit
-            else:
-                return None
-        if dtype is None or compression is None or array is None:
+        # In the direct subset, everything up to <binary> is an ordinary
+        # self-closing cvParam. Resolve each distinct declaration only once.
+        stop = data.find(b"<binary>", at, at + 8192)
+        if stop < 0:
             return None
-        compressed = compression == "zlib compression"
-        hint = count * np.dtype(dtype).itemsize if compressed else 0
-        if _inflate_base64 is not None and (0 < hint <= _MAX_HINT or not compressed):
+        header = data[at:stop]
+        cached = self._declarations.get(header)
+        if cached is None:
+            while at < stop and data[at:stop].strip():
+                tag = _TAG.match(data, at, stop)
+                if tag is None:
+                    return None
+                if tag.group(2) != b"cvParam" or not tag.group(4) or tag.group(1):
+                    return None
+                if self._param(tag.group(3)) is None:
+                    return None
+                at = tag.end()
+            element = ET.fromstring(b"<array>" + header + b"</array>")
+            spec = resolve(element, {}, "spectrum", read_only=True)
+            if spec is not None and (spec.codec not in (ZLIB, NONE) or len(element) != 3):
+                return None
+            unit = None
+            if spec is not None and ("unitCvRef" in spec.attrs or "unitName" in spec.attrs):
+                unit = spec.attrs.get("unitName") or spec.attrs.get("unitAccession")
+            if len(self._declarations) >= _MEMO:
+                self._declarations.clear()
+            self._declarations[header] = spec, unit
+        else:
+            spec, unit = cached
+        at = stop + len(b"<binary>")
+        compressed = spec is not None and spec.codec == ZLIB
+        hint = count * spec.dtype.itemsize if spec is not None else 0
+        if _inflate_base64 is not None and 0 < hint <= _MAX_HINT:
             # The text end and, off the GIL, the helper's private bytearray or None.
             raw, end = _inflate_base64(data, at, _MAX_TEXT, compressed, hint)
         else:
             raw, end = None, data.find(b"<", at)
         if end < 0 or end - at > _MAX_TEXT:
             return None
-        text = memoryview(data)[at:end]
+        if spec is None:
+            pass  # No app reads this array.
+        elif raw is None:
+            text = data[at:end]
+            if any(c in text for c in b" \n\r\t"):
+                return None
+            values = spec.decode(text, count, "spectrum")
+        else:
+            if len(raw) != hint:
+                return None
+            values = np.frombuffer(raw, dtype=spec.dtype)
         for expected in (b"binary", b"binaryDataArray"):
             tag = _TAG.match(data, end)
             if tag is None or tag.groups() != (b"/", expected, b"", b""):
                 return None
             end = tag.end()
-        if len(text):
-            if raw is None:  # binascii and zlib decide, as without the helper.
-                raw = binascii.a2b_base64(text, strict_mode=True)
-                if compressed:
-                    raw = zlib.decompress(raw, zlib.MAX_WBITS, hint if 0 < hint <= _MAX_HINT else zlib.DEF_BUF_SIZE)
-                raw = bytearray(raw)
-            # pyteomics returns writable arrays over a private copy of these bytes.
-            values = np.frombuffer(raw, dtype=dtype)
-        else:
-            values = np.array([], dtype=dtype)
-        label, unit = array
-        spectrum[label] = values
-        if label in _UNIT_ARRAYS:
-            spectrum[label + " unit"] = unit
+        if spec is not None:
+            spectrum[spec.name] = values
+            if spec.name in _UNIT_ARRAYS:
+                spectrum[spec.name + " unit"] = unit
         return end
 
     def _param(self, blob: bytes) -> tuple | None:

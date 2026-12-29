@@ -18,7 +18,8 @@ from openpyxl.utils import get_column_letter
 
 from kmzcore.psi_ms import vocabulary
 from kmzcomet import METHOD, __version__
-from kmzcomet.reader import UnitMzML, require_current_input, read_provenance
+from kmzcomet.reader import UnitMzML, require_current_input
+from kmzcore.sparse_profile import read_provenance
 from kmzcomet.model import Scan
 from kmzcomet.excel import DEFINITIONS
 from kmzcomet.model import Candidate, Measurement, Settings

@@ -559,22 +559,25 @@ class MainWindow(QMainWindow):
             request["polarity"],
             request["merge"],
             request["file_ids"],
+            adduct=request["adduct"],
         )
 
-    def extract_request(self, text: str, ppm: float, polarity: str, merge: bool, file_ids: list[int]) -> None:
+    def extract_request(self, text: str, ppm: float, polarity: str, merge: bool, file_ids: list[int],
+                        *, adduct: str | None = None) -> None:
         if self._busy or self.runtime.closing:
             return
         files = [self.session.files[file_id] for file_id in file_ids if file_id in self.session.files]
         if not files:
             return
-        jobs = plan_jobs(files, text, ppm, polarity, merge, self.session.new_trace_id)
+        jobs = plan_jobs(files, text, ppm, polarity, merge, self.session.new_trace_id, adduct=adduct)
         self._cache_hits_before = self._array_cache.hits
         self._cache_misses_before = self._array_cache.misses
         self._start_worker(ExtractWorker(jobs, self._array_cache), self._on_extracted)
 
-    def extract_sync(self, text: str, ppm: float, polarity: str, merge: bool, file_ids: list[int]) -> None:
+    def extract_sync(self, text: str, ppm: float, polarity: str, merge: bool, file_ids: list[int],
+                     *, adduct: str | None = None) -> None:
         files = [self.session.files[file_id] for file_id in file_ids if file_id in self.session.files]
-        jobs = plan_jobs(files, text, ppm, polarity, merge, self.session.new_trace_id)
+        jobs = plan_jobs(files, text, ppm, polarity, merge, self.session.new_trace_id, adduct=adduct)
         if not jobs:
             return
         target = jobs[0]["target"]

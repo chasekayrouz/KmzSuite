@@ -84,7 +84,7 @@ def main():
         output.mkdir()
         a, b = output / 'Synthetic Ω one.mzML', output / 'Synthetic two.mzML'
         write_fixture(a)
-        write_fixture(b)
+        write_fixture(b, zstd=True)
         subprocess.run(['/usr/bin/open', '-n', '-a', str(app), str(a), '--args', '--smoke-output', str(output), '--smoke-external'], env=env, cwd=outside, check=True)
         wait_file(output / 'ready.json')
         subprocess.run(['/usr/bin/open', '-a', str(app), str(b), str(a)], env=env, cwd=outside, check=True)

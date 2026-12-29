@@ -15,6 +15,7 @@ import numpy as np
 
 from kmzcore.cancel import Cancelled
 from kmzcore.mzml import looks_like_mzml
+from kmzcore.mzml_binary import ArrayHeaders, inline_groups
 from kmzcore.sparse_profile import Provenance, read_provenance
 from kmzviewer.extract import fill_missing_tic
 from kmzviewer.model import ScanTable, DadScanTable
@@ -68,7 +69,8 @@ def index_ms1(
     """Return one row per MS1 scan. Retention times are in minutes."""
     path = Path(path)
     size = path.stat().st_size
-    scanner = _HeaderScanner(is_cancelled, read_provenance(path, is_cancelled=is_cancelled))
+    arrays = ArrayHeaders(path, is_cancelled)
+    scanner = _HeaderScanner(is_cancelled, read_provenance(path, is_cancelled=is_cancelled), arrays.groups)
     read = 0
     with path.open("rb") as handle:
         # Spectrum readers reuse this pass instead of scanning the file again.
@@ -78,7 +80,7 @@ def index_ms1(
                 raise Cancelled()
             chunk = handle.read(chunk_size)
             read += len(chunk)
-            scanner.feed(chunk, final=not chunk)
+            scanner.feed(arrays.feed(chunk, find_native or bytes.find, final=not chunk), final=not chunk)
             if recorder is not None:
                 recorder.feed(chunk, final=not chunk)
             if on_progress is not None:
@@ -117,9 +119,10 @@ def _table_from_records(records: list[dict]) -> ScanTable:
 
 
 class _HeaderScanner:
-    def __init__(self, is_cancelled=None, provenance=None) -> None:
+    def __init__(self, is_cancelled=None, provenance=None, groups=None) -> None:
         self.is_cancelled = is_cancelled
         self.provenance = provenance or Provenance()
+        self.groups = groups or {}
         self.buf = bytearray()
         self.skipping = False
         self.ordinal = 0
@@ -153,7 +156,8 @@ class _HeaderScanner:
                     raise ValueError("The mzML file ends inside a spectrum header.")
                 return
             header_end = binary_at if binary_at >= 0 else close_at
-            header = bytes(self.buf[:header_end])
+            stated = bytes(self.buf[:header_end])
+            header = inline_groups(stated, self.groups)
             optical = b'MS:1000806' in header or b'MS:1000620' in header
             if optical:
                 try:
@@ -173,7 +177,7 @@ class _HeaderScanner:
                 record["sparse_profile"] = None
                 if self.provenance.methods:
                     # Only the spectrum ParamGroup is needed, before nested metadata.
-                    prefix = header.split(b"<scanList", 1)[0]
+                    prefix = stated.split(b"<scanList", 1)[0]
                     try:
                         record["sparse_profile"] = self.provenance.sampling(ET.fromstring(prefix + b"</spectrum>"))
                     except ET.ParseError:

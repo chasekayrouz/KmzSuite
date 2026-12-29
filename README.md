@@ -10,8 +10,8 @@ chromatograms and spectra, browses MS/MS scans and compares MS1 features across 
 | --- | --- |
 | **KmzConvert** | Converts SCIEX X500 WIFF and Agilent TOF/Q-TOF `.d` acquisitions to indexed mzML (app and `kmzconvert` command) |
 | **KmzViewer** | Plots TIC, BPC, EIC and UV (DAD) chromatograms and isoabsorbance plots; compares MS1 spectra; exports SVG figures; searches related MS/MS spectra |
-| **Kmz2Viewer** | Browses and filters MS/MS scans; suggests formulas for mass differences |
-| **KmzCoMet** | Compares MS1 ion features across WIFF runs; plots EICs and PCA; exports CSV and Excel |
+| **Kmz2Viewer** | Browses and filters MS/MS scans by precursor, fragments and neutral losses; suggests formulas for mass differences; exports MGF |
+| **KmzCoMet** | Compares MS1 ion features across WIFF or mzML runs; plots EICs and PCA; exports CSV and Excel |
 | **KmzSuite** | Launcher for the four apps above |
 
 The viewers open standard mzML files. All four tools work offline with local data.

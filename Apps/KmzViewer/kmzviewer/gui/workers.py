@@ -139,9 +139,10 @@ class ExtractWorker(QObject):
             self.finished.emit()
 
 
-def plan_jobs(session_files: list, text: str, ppm: float, polarity: str, merge: bool, new_id) -> list[dict]:
+def plan_jobs(session_files: list, text: str, ppm: float, polarity: str, merge: bool, new_id,
+              *, adduct: str | None = None) -> list[dict]:
     """Reserve trace IDs and snapshot each source's current display color."""
-    target = parse_targets(text, ppm)
+    target = parse_targets(text, ppm, adduct)
     plan = trace_plan(target, polarity, merge)
     jobs = []
     for loaded in session_files:

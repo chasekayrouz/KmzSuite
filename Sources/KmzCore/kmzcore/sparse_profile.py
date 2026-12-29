@@ -450,6 +450,21 @@ def read_provenance(path, *, is_cancelled=None):
     return Provenance()
 
 
+def declares_sparse_profile(path):
+    """Whether the metadata names Sparse Profile at all, even if edited beyond what rendering accepts."""
+    name, value = "KmzSuite representation", _COMMON["KmzSuite representation"]
+    try:
+        with open(path, "rb") as stream:
+            for _, element in ET.iterparse(stream, events=("start",)):
+                if _tag(element) == "spectrumList":
+                    return False
+                if _tag(element) == "userParam" and element.get("name") == name and element.get("value") == value:
+                    return True
+    except ET.ParseError:
+        pass  # Reported when the spectra are read.
+    return False
+
+
 def rendering_connections(check, mz, intensity):
     """Fail closed on incompatible arrays, preserving ordinary rendering as fallback."""
     if check is None:

@@ -249,7 +249,8 @@ def _settings(trace):
     if trace.kind == 'eic' and key:
         if key[2] == 'range':
             return f"MS1, {key[1]} polarity; m/z {key[3]!r} through {key[4]!r}, inclusive."
-        return f"MS1, {key[1]} polarity; m/z {', '.join(map(repr, key[3]))}; ±{key[4]!r} ppm."
+        calculated = "" if len(key) < 6 else " calculated for " + ", ".join(f"{formula} {adduct}" for formula, adduct in key[5])
+        return f"MS1, {key[1]} polarity; m/z {', '.join(map(repr, key[3]))}{calculated}; ±{key[4]!r} ppm."
     if trace.kind == 'ewc' and key:
         reference = 'none' if key[3] is None else f'{key[3][0]!r} nm, bandwidth {key[3][1]!r} nm'
         return f"EWC {key[1]!r} nm, bandwidth {key[2]!r} nm; reference: {reference}."

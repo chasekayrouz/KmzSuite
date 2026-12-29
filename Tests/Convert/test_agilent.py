@@ -2,6 +2,7 @@
 import json
 import struct
 import threading
+import zlib
 
 import numpy as np
 import pytest
@@ -33,6 +34,7 @@ XSD = """<?xml version="1.0" encoding="utf-8"?>
     <xs:element name="ByteCount" type="xs:int"/><xs:element name="PointCount" type="xs:int"/>
     <xs:element name="UncompressedByteCount" type="xs:int" minOccurs="0"/>
     <xs:element name="MinX" type="xs:double" minOccurs="0"/><xs:element name="MaxX" type="xs:double" minOccurs="0"/>
+    <xs:element name="MaxY" type="xs:double" minOccurs="0"/>
   </xs:sequence></xs:complexType>
   <xs:complexType name="DataDependentScanParamType"><xs:sequence>
     <xs:element name="DDScanID" type="xs:int"/><xs:element name="DDScanParamMz" type="xs:double"/>
@@ -46,7 +48,7 @@ RECORD = np.dtype([("ScanID", "<i4"), ("ScanMethodID", "<i4"), ("TimeSegmentID",
                    ("DDScanID", "<i4"), ("DDScanParamMz", "<f8")]
                   + [(f"b{i}_{n}", t) for i in range(2) for n, t in
                      (("format", "<i4"), ("offset", "<i8"), ("bytes", "<i4"), ("points", "<i4"),
-                      ("uncompressed", "<i4"), ("minx", "<f8"), ("maxx", "<f8"))])
+                      ("uncompressed", "<i4"), ("minx", "<f8"), ("maxx", "<f8"), ("maxy", "<f8"))])
 # MassHunter B.06 schemas declare ChromScaleFactor as xs:double; its records hold a 4-byte float.
 XSD_CHROM_SCALE = XSD.replace('<xs:element name="MassCalOffset"',
                               '<xs:element name="ChromScaleFactor" type="xs:double" minOccurs="0"/><xs:element name="MassCalOffset"')
@@ -97,9 +99,10 @@ def rle_block(x0, dx, y):
 
 
 def make_bundle(root, name="Run.d", *, encoding="lzf", device="QTOF", per_scan_cal=False, tamper=None, extra=(),
-                cal_offsets=None, levels=(1, 2, 1), centroid=False, chrom_scale=None, cycles=1):
-    """A synthetic bundle; ``centroid`` stores only MSPeak.bin centroids (empty MSProfile.bin) and
-    ``chrom_scale`` adds a ChromScaleFactor record field of that type, declared xs:double."""
+                cal_offsets=None, levels=(1, 2, 1), centroid=False, both=False, older=False, chrom_scale=None, cycles=1):
+    """A synthetic bundle; ``centroid`` stores only MSPeak.bin centroids (empty MSProfile.bin), ``older`` puts
+    MaxX 22 samples past the profile as B.05 does, ``both`` also stores two centroids per scan beside the
+    profile, with the record's TIC and base peak describing the centroids, and ``chrom_scale`` adds a ChromScaleFactor record field of that type, declared xs:double."""
     bundle = root / name
     acq = bundle / "AcqData"
     acq.mkdir(parents=True)
@@ -120,6 +123,8 @@ def make_bundle(root, name="Run.d", *, encoding="lzf", device="QTOF", per_scan_c
             y[k] = v
         if encoding == "lzf":
             block = lzf_literals(struct.pack("<dd", x0, dx) + y.astype("<i4").tobytes())
+        elif encoding == "deflate":
+            block = zlib.compress(struct.pack("<dd", x0, dx) + y.astype("<i4").tobytes(), wbits=-15)
         else:
             block = rle_block(x0, dx, y)
         top = int(np.argmax(y))
@@ -133,7 +138,7 @@ def make_bundle(root, name="Run.d", *, encoding="lzf", device="QTOF", per_scan_c
                       if per_scan_cal or cal_offsets == "reverse" else 0,
                       DDScanID=sid, b0_format=1, b0_offset=len(profile), b0_bytes=len(block), b0_points=points,
                       b0_uncompressed=16 + 4 * points, b0_minx=float(cal.mz(t_axis[:1])[0]),
-                      b0_maxx=float(cal.mz(t_axis[-1:])[0]), b1_format=2)
+                      b0_maxx=float(cal.mz(t_axis[-1:])[0]), b0_maxy=float(y.max()), b1_format=2)
         if chrom_scale is not None:
             values["ChromScaleFactor"] = 1.0
         if centroid:
@@ -143,6 +148,13 @@ def make_bundle(root, name="Run.d", *, encoding="lzf", device="QTOF", per_scan_c
             values.update(b0_format=2, b0_offset=len(peak), b0_bytes=len(centroids), b0_points=len(at),
                           b0_uncompressed=0, b0_minx=float(mz[0]), b0_maxx=float(mz[-1]), b1_format=0)
             peak += centroids
+        if both or older:
+            values.update(b0_maxx=float(cal.mz(x0 + dx * (points + 22))))
+        if both:  # beside the first peak, and between samples at the tallest, a little above its highest sample
+            at, height = x0 + dx * np.array([min(peaks) - 1, top + 0.3]), np.array([1.5, y.max() + 0.5], "<f4")
+            values.update(TIC=float(height.sum()), BasePeakValue=float(height[1]), BasePeakMZ=float(cal.mz(at)[1]),
+                          b1_offset=len(peak), b1_bytes=24, b1_points=2)
+            peak += at.astype("<f8").tobytes() + height.tobytes()
         for k, v in values.items():
             r[k] = v
         if tamper:
@@ -154,7 +166,7 @@ def make_bundle(root, name="Run.d", *, encoding="lzf", device="QTOF", per_scan_c
     (acq / "MSScan.bin").write_bytes(bytes(header) + b"".join(records))
     (acq / "MSScan.xsd").write_text(XSD if chrom_scale is None else XSD_CHROM_SCALE)
     (acq / "MSProfile.bin").write_bytes(b"" if centroid else bytes(profile))
-    if centroid:
+    if centroid or both:
         (acq / "MSPeak.bin").write_bytes(bytes(peak))
     (acq / "MSTS.xml").write_text(f"<TimeSegments><TimeSegment TimeSegmentID=\"1\"><NumOfScans>{len(scans)}</NumOfScans></TimeSegment></TimeSegments>")
     (acq / "Devices.xml").write_text(f"<Devices><Device DeviceID=\"1\"><Name>{device}</Name><ModelNumber>G0000X</ModelNumber>"
@@ -258,6 +270,26 @@ def test_agilent_threaded_output_equals_serial(tmp_path, monkeypatch, encoding, 
         assert threaded.read_bytes() == serial.read_bytes()
 
 
+def test_agilent_spectra_and_tic_use_the_production_encoder(tmp_path, monkeypatch):
+    from scripts.validation.check_mzml import assert_same_mzml
+
+    encode = native.deflate_base64
+    emitted = []
+
+    def record(*arrays):
+        emitted.extend(array.dtype for array in arrays)
+        return encode(*arrays)
+
+    monkeypatch.setattr(native, "deflate_base64", record)
+    with AgilentReader(make_bundle(tmp_path)) as reader:
+        accelerated = write_mzml(reader, tmp_path / "accelerated.mzML")
+        assert len(emitted) == 2 * len(reader.scans) + 3
+        assert emitted[-1] == np.dtype("<i8")
+        monkeypatch.setattr(native, "_same_zlib", lambda: False)
+        fallback = write_mzml(reader, tmp_path / "fallback.mzML")
+    assert_same_mzml(accelerated, fallback)
+
+
 def test_agilent_worker_errors_follow_scan_order(tmp_path, monkeypatch):
     def tamper(sid, record):
         if sid in (12, 13):
@@ -266,7 +298,7 @@ def test_agilent_worker_errors_follow_scan_order(tmp_path, monkeypatch):
     output = tmp_path / "failed.mzML"
     with AgilentReader(bundle) as reader:
         monkeypatch.setattr(native, "workers", lambda _: 0)
-        with pytest.raises(FormatError, match="TIC: scanId=12") as serial:
+        with pytest.raises(FormatError, match="TIC .*scanId=12") as serial:
             write_mzml(reader, output)
         later_failed = threading.Event()
         arrays = reader.arrays
@@ -362,13 +394,282 @@ def test_chrom_scale_factor_may_be_stored_as_float_despite_the_schema(tmp_path, 
     reader.close()
 
 
-def test_narrowed_chrom_scale_factor_must_read_as_one(tmp_path):
-    # Another four-byte disagreement with the schema must not pass as the B.06 float field.
-    def scaled(sid, record):
-        record["ChromScaleFactor"] = 0.5
+@pytest.mark.parametrize("sid, factor", [(12, 0.5), (12, np.nan), (12, np.inf), (11, 1.6)])
+def test_narrowed_chrom_scale_factor_must_be_one_masshunter_writes(tmp_path, sid, factor):
+    # Another four-byte disagreement with the schema must not pass as the float field.
+    def scaled(scan, record):
+        if scan == sid:
+            record["ChromScaleFactor"] = factor
     with pytest.raises(FormatError, match="record size"):
         AgilentReader(make_bundle(tmp_path, chrom_scale="<f4", tamper=scaled))
     AgilentReader(make_bundle(tmp_path / "double", chrom_scale="<f8", tamper=scaled)).close()
+
+
+def test_msms_chrom_scale_factor_does_not_scale_the_spectrum(tmp_path):
+    def scaled(sid, record):
+        record["ChromScaleFactor"] = 1.6 if sid == 12 else 1
+    with AgilentReader(make_bundle(tmp_path, chrom_scale="<f4", tamper=scaled)) as reader:
+        assert reader.arrays(reader.scans[1])[1].sum() == 330
+
+
+# Variants of other MassHunter versions, each recognised from the folder itself.
+
+def edit_blocks(bundle, edit):
+    """Rewrite MSProfile.bin after ``edit(blocks)`` changed the list of its blocks; records follow."""
+    acq = bundle / "AcqData"
+    scan, profile = bytearray((acq / "MSScan.bin").read_bytes()), (acq / "MSProfile.bin").read_bytes()
+    records = np.frombuffer(scan, RECORD, offset=struct.unpack_from("<I", scan, 0x58)[0])
+    blocks = [profile[r["b0_offset"]:r["b0_offset"] + r["b0_bytes"]] for r in records]
+    edit(blocks)
+    out = bytearray(profile[:68])
+    for r, block in zip(records, blocks, strict=True):
+        r["b0_offset"], r["b0_bytes"] = len(out), len(block)
+        out += block
+    del records
+    (acq / "MSScan.bin").write_bytes(scan)
+    (acq / "MSProfile.bin").write_bytes(out)
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_masshunter_11_schema_prefix_and_zero_block_size(tmp_path, monkeypatch, native):
+    if not native:
+        monkeypatch.setattr(agilent, "_agilent", None)
+    plain = AgilentReader(make_bundle(tmp_path, "Plain.d", encoding="rle", per_scan_cal=True))
+    bundle = make_bundle(tmp_path, encoding="rle", per_scan_cal=True, tamper=lambda sid, r: r.__setitem__("b0_uncompressed", 0))
+    schema = XSD
+    for kind in ("DataDependentScanParamType", "SpectrumParamsType"):
+        schema = schema.replace(f'type="{kind}"', f'type="mstns:{kind}"')
+    (bundle / "AcqData/MSScan.xsd").write_text(schema, encoding="utf-8-sig")
+    with plain, AgilentReader(bundle) as reader:
+        assert reader.records.dtype == plain.records.dtype and reader.profile_encoding() == "run-length"
+        for a, b in zip(plain.scans, reader.scans, strict=True):
+            for x, y in zip(plain.arrays(a), reader.arrays(b), strict=True):
+                assert np.array_equal(x, y)
+
+
+@pytest.mark.parametrize("encoding, size", [("lzf", 0), ("deflate", 0), ("rle", 1612), ("lzf", 1612)])
+def test_other_block_sizes_are_refused(tmp_path, encoding, size):
+    bundle = make_bundle(tmp_path, encoding=encoding, tamper=lambda sid, r: r.__setitem__("b0_uncompressed", size))
+    with pytest.raises(FormatError, match="profile block size"), AgilentReader(bundle) as reader:
+        reader.arrays(reader.scans[0])
+
+
+def without_signal(sid, record):
+    if sid == 12:
+        for name in ("TIC", "BasePeakValue", "BasePeakMZ", "b0_maxy"):
+            record[name] = 0
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_scans_without_signal_are_empty_spectra(tmp_path, missing):
+    def tamper(sid, record):
+        without_signal(sid, record)
+        if missing and sid == 12:
+            record["b0_points"] = record["b0_uncompressed"] = record["b0_minx"] = record["b0_maxx"] = 0
+    bundle = make_bundle(tmp_path, encoding="rle", tamper=tamper)
+    # A run-length block that ends after its marker, or no block at all.
+    edit_blocks(bundle, lambda blocks: blocks.__setitem__(1, b"" if missing else blocks[1][:20]))
+    output = tmp_path / "empty.mzML"
+    assert main([str(bundle), "-o", str(output)]) == 0
+    spectra = list(mzml.MzML(str(output)))
+    assert [len(s["intensity array"]) > 0 for s in spectra] == [True, False, True]
+    assert ("scanWindowList" in spectra[1]["scanList"]["scan"][0]) is not missing
+
+
+@pytest.mark.parametrize("length, tamper, message", [
+    (20, None, "disagrees with TIC"), (22, without_signal, "Truncated run-length block"),
+    (0, None, "stores no profile although its record reports signal"), (0, without_signal, "stores no profile"),
+])
+def test_missing_signal_is_refused_when_the_record_reports_some(tmp_path, length, tamper, message):
+    bundle = make_bundle(tmp_path, encoding="rle", tamper=tamper)
+    edit_blocks(bundle, lambda blocks: blocks.__setitem__(1, blocks[1][:length]))
+    with pytest.raises(FormatError, match=message), AgilentReader(bundle) as reader:
+        reader.arrays(reader.scans[1])
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_deflate_profiles_equal_lzf_ones(tmp_path, monkeypatch, native):
+    if not native:
+        monkeypatch.setattr(agilent, "_agilent", None)
+    lzf = AgilentReader(make_bundle(tmp_path, "Lzf.d"))
+    with lzf, AgilentReader(make_bundle(tmp_path, encoding="deflate")) as reader:
+        assert (lzf.profile_encoding(), reader.profile_encoding()) == ("LZF", "DEFLATE")
+        for a, b in zip(lzf.scans, reader.scans, strict=True):
+            for x, y in zip(lzf.arrays(a), reader.arrays(b), strict=True):
+                assert np.array_equal(x, y)
+
+
+@pytest.mark.parametrize("damage", [lambda b: b[:-1], lambda b: b + b"\0", lambda b: b[4:],
+                                    lambda b: zlib.compress(bytes(1612), wbits=-15), lambda b: zlib.compress(bytes(1620), wbits=-15)])
+def test_damaged_deflate_blocks_are_refused(tmp_path, damage):
+    bundle = make_bundle(tmp_path, encoding="deflate")
+    edit_blocks(bundle, lambda blocks: blocks.__setitem__(0, damage(blocks[0])))
+    with pytest.raises(FormatError, match="neither LZF nor DEFLATE"):
+        AgilentReader(bundle)
+
+
+@pytest.mark.parametrize("beyond, kept", [(22, True), (4000, False)])
+def test_scan_window_ends_with_the_profile_when_maxx_lies_far_beyond_it(tmp_path, beyond, kept):
+    maxx, end = (float(default_cal().mz(30000. + 0.5 * n)) for n in (400 + beyond, 400))
+    with AgilentReader(make_bundle(tmp_path, tamper=lambda sid, r: r.__setitem__("b0_maxx", maxx))) as reader:
+        assert {e.upper_mz for e in reader.experiments} == {maxx if kept else end}
+
+
+@pytest.mark.parametrize("encoding", ["lzf", "deflate"])
+def test_record_may_summarize_the_centroids_stored_beside_the_profile(tmp_path, encoding):
+    plain = AgilentReader(make_bundle(tmp_path, "Plain.d"))
+    bundle = make_bundle(tmp_path, encoding=encoding, both=True)
+    with plain, AgilentReader(bundle) as reader:
+        for a, b in zip(plain.scans, reader.scans, strict=True):
+            assert b.tic != a.tic
+            for x, y in zip(plain.arrays(a), reader.arrays(b), strict=True):
+                assert np.array_equal(x, y)
+
+
+def test_record_may_describe_a_scan_whose_centroids_were_not_kept(tmp_path):
+    def none_kept(sid, r):
+        if sid == 12:
+            for name in ("TIC", "BasePeakValue", "BasePeakMZ", "b1_offset", "b1_bytes", "b1_points"):
+                r[name] = 0
+    with AgilentReader(make_bundle(tmp_path, both=True, tamper=none_kept)) as reader:
+        assert reader.arrays(reader.scans[1])[1].sum() == 330
+
+
+def test_scan_windows_with_one_maxx_end_with_their_own_profiles(tmp_path):
+    # The second scan starts 10,000 samples later; both state the same MaxX far beyond their data.
+    maxx = float(default_cal().mz(60000.))
+    def later(sid, r):
+        r["b0_maxx"] = maxx
+        if sid == 12:
+            r["b0_minx"], r["BasePeakMZ"] = default_cal().mz(35000.), default_cal().mz(35060.)
+    bundle = make_bundle(tmp_path, tamper=later)
+    raw = struct.pack("<dd", 35000., 0.5) + bytes(4 * 120) + struct.pack("<2i", 300, 25) + bytes(4 * 178) + struct.pack("<i", 5) + bytes(4 * 99)
+    edit_blocks(bundle, lambda blocks: blocks.__setitem__(1, lzf_literals(raw)))
+    with AgilentReader(bundle) as reader:
+        assert [e.upper_mz for e in reader.experiments] == [float(default_cal().mz(t)) for t in (30200., 35200.)]
+        assert reader.arrays(reader.scans[1])[1].sum() == 330
+
+
+def test_profile_blocks_need_points(tmp_path):
+    bundle = make_bundle(tmp_path, tamper=lambda sid, r: r.__setitem__("b0_points", 0))
+    with pytest.raises(FormatError, match="without points at scanId=11"):
+        AgilentReader(bundle)
+
+
+def refuses(bundle, message):
+    with AgilentReader(bundle) as reader:
+        reader.arrays(reader.scans[0])
+        with pytest.raises(FormatError, match=f"{message}.*scanId=12.*Synthetic 1.0.*not supported"):
+            reader.arrays(reader.scans[1])
+
+
+@pytest.mark.parametrize("field, value", [
+    ("TIC", 301.), ("BasePeakValue", 300.), ("BasePeakMZ", 900.),  # centroids do not reproduce the record
+    ("b0_maxy", 299.),                                             # profile does not reproduce its own maximum
+    ("b0_maxx", float(default_cal().mz(30200.))),                  # not the older form
+    ("b1_points", 1), ("b1_points", -2), ("b1_bytes", 12), ("b1_offset", 10), ("b1_offset", 5000),
+])
+def test_centroid_summary_must_fit_centroids_and_profile(tmp_path, field, value):
+    def tamper(sid, r):
+        if sid == 12:
+            r[field] = value
+    refuses(make_bundle(tmp_path, both=True, tamper=tamper), "disagrees with TIC")
+
+
+@pytest.mark.parametrize("field, value", [("TIC", 5.), ("BasePeakValue", 5.), ("b1_bytes", 24)])
+def test_a_scan_without_kept_centroids_has_an_empty_record(tmp_path, field, value):
+    def tamper(sid, r):
+        if sid == 12:
+            for name in ("TIC", "BasePeakValue", "BasePeakMZ", "b1_offset", "b1_bytes", "b1_points"):
+                r[name] = 0
+            r[field] = value
+    refuses(make_bundle(tmp_path, both=True, tamper=tamper), "disagrees with TIC")
+
+
+@pytest.mark.parametrize("which, sample, accepted", [
+    (0, 121, True), (0, 122, True), (0, 123, False), (0, 250, False),   # every centroid beside signal
+    (1, 121, True), (1, 122, True), (1, 299.5, False), (1, 300, False),  # the tallest one also at its height
+    (1, 250, False), (1, -5, False), (1, 400, False),
+])
+def test_centroids_must_lie_on_the_profile(tmp_path, which, sample, accepted):
+    at = 30000. + 0.5 * sample
+    def moved(sid, r):
+        if sid == 12 and which == 1:
+            r["BasePeakMZ"] = default_cal().mz(at)
+    bundle = make_bundle(tmp_path, both=True, tamper=moved)
+    path = bundle / "AcqData/MSPeak.bin"
+    data = bytearray(path.read_bytes())
+    struct.pack_into("<d", data, 68 + 24 + 8 * which, at)
+    path.write_bytes(data)
+    if accepted:
+        with AgilentReader(bundle) as reader:
+            assert reader.arrays(reader.scans[1])[1].sum() == 330
+    else:
+        refuses(bundle, "disagrees with TIC")
+
+
+@pytest.mark.parametrize("change", ["height", "time"])
+def test_invalid_centroids_beside_a_profile_are_refused(tmp_path, change):
+    bundle = make_bundle(tmp_path, both=True)
+    path = bundle / "AcqData/MSPeak.bin"
+    data = bytearray(path.read_bytes())
+    struct.pack_into(*(("<f", data, 68 + 24 + 16, -1.5) if change == "height" else ("<d", data, 68 + 24, np.nan)))
+    path.write_bytes(data)
+    with AgilentReader(bundle) as reader, pytest.raises(FormatError, match="Invalid stored centroid at scanId=12"):
+        reader.arrays(reader.scans[1])
+
+
+@pytest.mark.parametrize("encoding, older, peaks, shift, accepted", [
+    ("lzf", False, True, 0, True), ("lzf", False, True, 0.02, False),
+    ("lzf", False, False, 0, False), ("lzf", True, True, 0, False), ("rle", False, True, 0, False),
+])
+def test_base_peak_mz_may_come_from_the_sample_number(tmp_path, encoding, older, peaks, shift, accepted):
+    # MassHunter B.06.01 before SP1, only in runs that also store centroids.
+    def numbered(sid, r):
+        r["TIC"], r["BasePeakValue"] = {11: (43100, 40000), 12: (330, 300), 13: (300, 200)}[sid]
+        if sid == 12:
+            r["BasePeakMZ"] = default_cal().mz(60000. + 120) * (1 + shift * 1e-6)
+        else:
+            r["BasePeakMZ"] = default_cal().mz(30000. + 0.5 * {11: 200, 13: 61}[sid])
+        if not older:
+            r["b0_maxx"] = default_cal().mz(30200.)
+    bundle = make_bundle(tmp_path, encoding=encoding, both=True, tamper=numbered)
+    if not peaks:
+        (bundle / "AcqData/MSPeak.bin").unlink()
+    if accepted:
+        with AgilentReader(bundle) as reader:
+            assert reader.arrays(reader.scans[1])[1].sum() == 330
+    else:
+        refuses(bundle, "base-peak m/z disagrees")
+
+
+@pytest.mark.parametrize("encoding, older, field, value, accepted", [
+    ("lzf", True, "TIC", 335, True), ("deflate", True, "TIC", 458, True),
+    ("lzf", True, "TIC", 459, False), ("lzf", True, "TIC", 330.5, False), ("lzf", True, "TIC", 329, False),
+    ("lzf", False, "TIC", 335, False), ("rle", True, "TIC", 335, False),
+    ("lzf", True, "BasePeakValue", 299, False), ("lzf", True, "BasePeakMZ", 104., False),
+])
+def test_older_profile_only_tic_may_count_one_unstored_sample(tmp_path, encoding, older, field, value, accepted):
+    def longer(sid, r):
+        if sid == 12:
+            r["TIC"] = 335
+            r[field] = value
+    bundle = make_bundle(tmp_path, encoding=encoding, older=older, tamper=longer)
+    if accepted:
+        with AgilentReader(bundle) as reader:
+            assert reader.arrays(reader.scans[1])[1].sum() == 330
+    else:
+        refuses(bundle, "disagrees with TIC")
+
+
+@pytest.mark.parametrize("encoding", ["lzf", "deflate", "rle"])
+@pytest.mark.parametrize("x0, dx", [(np.inf, 0.5), (0., 0.5), (30000., -0.5), (30000., np.nan)])
+def test_invalid_profile_axes_are_refused(encoding, x0, dx):
+    y = np.array([0, 3, 0], dtype="<i4")
+    raw = struct.pack("<dd", x0, dx) + y.tobytes()
+    block = {"lzf": lzf_literals, "deflate": lambda b: zlib.compress(b, wbits=-15), "rle": lambda _: rle_block(x0, dx, y)}[encoding](raw)
+    with pytest.raises(FormatError, match="profile axis"):
+        decode_profile(block, 3, 28)
 
 
 def test_centroid_only_bundle_yields_the_stored_centroids(tmp_path):
@@ -592,7 +893,7 @@ def _rewrite(path, old, new):
 
 @pytest.mark.parametrize("damage, message", [
     (lambda b: _rewrite(b / "AcqData/MSScan.xsd", 'name="ChargeState" type="xs:int"', 'name="ChargeState" type="xs:decimal"'),
-     "older MassHunter"),
+     "declares ChargeState as xs:decimal.*acquisition software: Synthetic 1.0"),
     (lambda b: _rewrite(b / "AcqData/MSTS.xml", "<NumOfScans>3<", "<NumOfScans>4<"), "scan count|record size"),
     (lambda b: _rewrite(b / "AcqData/Devices.xml", "</Devices>",
                         '<Device DeviceID="2"><Name>TOF</Name></Device></Devices>'), "More than one"),

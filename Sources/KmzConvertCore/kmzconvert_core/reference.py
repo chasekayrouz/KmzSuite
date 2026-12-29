@@ -4,16 +4,16 @@ Binary arrays are decoded to numbers, independently of XML formatting.
 """
 from __future__ import annotations
 
-import base64
 from collections import Counter
 import hashlib
 import json
 from pathlib import Path
 import sys
 import xml.etree.ElementTree as ET
-import zlib
 
 import numpy as np
+
+from kmzcore.mzml_binary import read_groups, resolve
 
 NS = "{http://psi.hupo.org/ms/mzml}"
 
@@ -26,42 +26,28 @@ def value(params, accession, default=None):
     return params.get(accession, {}).get("value", default)
 
 
-def read_arrays(element):
+def read_arrays(element, groups=None):
     result = {}
-    for b in element.findall(".//" + NS + "binaryDataArray"):
-        params = cv(b)
-        kinds = [("MS:1000514", "mz"), ("MS:1000515", "intensity"),
-                 ("MS:1000595", "time"), ("MS:1000617", "wavelength")]
-        kind = next((name for accession, name in kinds if accession in params), "unknown")
-        if "MS:1000523" in params:
-            dtype = "<f8"
-        elif "MS:1000521" in params:
-            dtype = "<f4"
-        elif "MS:1000522" in params:
-            dtype = "<i8"
-        elif "MS:1000519" in params:
-            dtype = "<i4"
-        else:
-            raise ValueError(f"Unsupported binary numeric representation: {params}")
-        raw = base64.b64decode(b.findtext(NS + "binary") or "", validate=True)
-        if "MS:1000574" in params:
-            raw = zlib.decompress(raw)
-        elif "MS:1000576" not in params:
-            raise ValueError("Unsupported mzML compression")
-        if kind == "unknown" and "MS:1000786" in params:
-            kind = params["MS:1000786"]["value"]
-        result[kind] = np.frombuffer(raw, dtype=dtype)
+    ident = element.get("id", "unknown scan")
+    kinds = {"m/z array": "mz", "intensity array": "intensity",
+             "time array": "time", "wavelength array": "wavelength"}
+    for array in element.findall(".//" + NS + "binaryDataArray"):
+        spec = resolve(array, groups or {}, ident)
+        length = array.get("arrayLength", element.get("defaultArrayLength"))
+        kind = kinds.get(spec.name, spec.name)
+        result[kind] = spec.decode(array.findtext(NS + "binary"), length, ident)
     return result
 
 
 def iter_records(path, tag="spectrum"):
+    groups = read_groups(path)
     for _, element in ET.iterparse(path, events=("end",)):
         if element.tag != NS + tag:
             if element.tag in (NS + 'spectrum', NS + 'chromatogram'):
                 element.clear()
             continue
         params = cv(element)
-        arrays = read_arrays(element)
+        arrays = read_arrays(element, groups)
         record = dict(element.attrib)
         record["cv"] = params
         record["ms_level"] = int(value(params, "MS:1000511", 0))

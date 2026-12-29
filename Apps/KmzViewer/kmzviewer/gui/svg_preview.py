@@ -10,10 +10,11 @@ from PySide6.QtGui import QColor, QDrag, QPainter, QPen
 from PySide6.QtSvgWidgets import QSvgWidget
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QColorDialog, QDialog, QDoubleSpinBox,
-    QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QMessageBox, QPushButton, QScrollArea, QSplitter, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
+from kmzcore.runtime.qt import save_path
 from kmzviewer.export_svg import ExportOptions, legend_font_properties, render_with_layout, suggested_y_interval
 from kmzcore.trace_style import FILL_ALPHA
 
@@ -541,11 +542,9 @@ class ExportDialog(QDialog):
         self.update_preview()
         if not self.svg_bytes:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Save SVG", self.default_path, "SVG (*.svg)")
+        path = save_path(self, "Save SVG", self.default_path, "SVG (*.svg)", ".svg")
         if not path:
             return
-        if not path.lower().endswith(".svg"):
-            path += ".svg"
         try:
             Path(path).write_bytes(self.svg_bytes)
         except OSError as exc:

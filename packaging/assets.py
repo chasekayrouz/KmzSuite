@@ -35,6 +35,8 @@ def generate(root, destination):
         subprocess.run(['iconutil', '-c', 'icns', str(iconset), '-o', str(destination / f'{key}.icns')], check=True)
     licenses = destination / 'THIRD_PARTY_LICENSES'
     licenses.mkdir(exist_ok=True)
+    (licenses / 'libdeflate').mkdir(exist_ok=True)
+    shutil.copyfile(root / 'Sources/KmzConvertCore/vendor/libdeflate/COPYING', licenses / 'libdeflate/COPYING')
     for dist in distributions():
         name = dist.metadata['Name']
         folder = licenses / name

@@ -29,5 +29,7 @@ app = BUNDLE(coll,name='KmzCoMet.app',icon=str(generated/'comet.icns'),bundle_id
                          'CFBundleDocumentTypes':[
                              {'CFBundleTypeName':'SCIEX acquisition','CFBundleTypeExtensions':['wiff','wiff2'],
                               'CFBundleTypeRole':'Viewer','LSHandlerRank':'Alternate'},
+                             {'CFBundleTypeName':'mzML mass spectrometry data','CFBundleTypeExtensions':['mzML','mzml'],
+                              'CFBundleTypeRole':'Viewer','LSHandlerRank':'Alternate'},
                              {'CFBundleTypeName':'KmzCoMet saved analysis','CFBundleTypeExtensions':['kmzcomet'],
                               'CFBundleTypeRole':'Editor','LSHandlerRank':'Owner'}]})

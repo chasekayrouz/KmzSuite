@@ -40,7 +40,7 @@ and run the downloaded installer when you are ready.
 1. Convert acquisitions to mzML with **KmzConvert**.
 2. Inspect chromatograms and spectra in **KmzViewer**.
 3. Look at MS/MS scans for a mass of interest in **Kmz2Viewer**.
-4. Compare features across many runs with **KmzCoMet**, which reads WIFF files
+4. Compare features across many runs with **KmzCoMet**, which reads WIFF or mzML files
    directly.
 
 ## Convert acquisitions: KmzConvert
@@ -110,7 +110,9 @@ If you built KmzSuite from source, use `~/Applications/KmzSuite/kmzconvert` inst
    actions: extract, show only selected, hide, change color or remove.
 3. To plot an extracted ion chromatogram, choose **Chromatogram → Extract EIC**
    (**Cmd+E**). Enter a mass (`273.1559`), a list (`273.1559, 301.1410`) or a range
-   (`250-300`), then pick the ppm tolerance, polarity and files.
+   (`250-300`), then pick the ppm tolerance, polarity and files. You can also
+   enter a molecular formula (`C15H10O5`) and choose an adduct such as [M+H]+; the
+   dialog shows the calculated m/z before you extract.
 4. To plot the most intense ion in each scan, click **Extract BPC…**.
 5. To limit all TIC, BPC and EIC traces to an m/z range, use the **m/z filter**
    above the plots: enter **Start** and **Stop**, then click **Apply**. **Clear**
@@ -184,22 +186,33 @@ Right-click a peak label in the MS1 spectra:
 1. Choose **Open mzML** (**Cmd+O**). You can open several files; the table lists
    every MS/MS scan.
 2. Narrow the list with the filters: **Precursor m/z**, **Fragment m/z** (20 ppm by
-   default), **Fragment ≥ % base peak** and **RT min/max**. Empty fields don't
-   filter. **Clear filters** shows every scan again.
+   default), **Neutral loss**, **Fragment ≥ % base peak** and **RT min/max**. Empty
+   fields don't filter. **Clear filters** shows every scan again.
+   - To look for several fragments or losses, separate them with commas, for
+     example `85.0284, 127.0390`. **Match all** keeps scans that contain every one;
+     **Match any** keeps scans that contain at least one.
+   - A neutral loss of `162.0528` finds scans with a peak 162.0528 below the
+     precursor m/z.
 3. Click a row to see its spectrum. **Left/Right arrow** keys move through the rows;
    **F** returns to the full view.
 4. Turn on **Show neutral losses** to connect major peaks and see candidate
    formulas for the mass differences. **Formula settings** controls the tolerance,
    elements and double-bond equivalents. These are predicted formulas, not
    identified fragments.
+5. To use spectra in SIRIUS, GNPS, MZmine or other programs, choose **File → Export
+   Selected MS/MS as MGF…**, or **Export All Shown MS/MS as MGF…** for every scan in
+   the table. Shift-click or Cmd-click selects several rows. For profile data the
+   file lists each peak's highest stored point, not a centroid mass.
 
 ## Compare runs: KmzCoMet
 
 KmzCoMet finds MS1 ion features (an m/z at a retention time) across several runs
 and measures their peak height in every run.
 
-1. Click **Add WIFF Files** (**Cmd+O**) or drag files in. Drag the list to reorder
-   it; the first file sets the reference retention times.
+1. Click **Add Files** (**Cmd+O**) or drag WIFF or mzML files in. Drag the list to
+   reorder it; the first file sets the reference retention times. To compare Agilent
+   runs, convert them with KmzConvert first. Sparse Profile files are not accepted,
+   and profile and centroid files can't be mixed.
 2. Optionally open **Settings**. The defaults are a reasonable starting point, not
    universal values.
 3. Click **Run Analysis** (**Cmd+R**). The analysis runs on your Mac and never
@@ -209,7 +222,7 @@ and measures their peak height in every run.
    **0** means it was measured with no signal. Click headers to sort; use the
    search and m/z/RT bounds to filter.
 5. To plot EICs, click height cells (or a row's checkbox), then click **Plot EICs**
-   (**Cmd+E**). Plots open in a new tab and need the original WIFF files.
+   (**Cmd+E**). Plots open in a new tab and need the original files.
 6. Click **Plot PCA** for an interactive 3D view of how features vary across runs.
    Drag to rotate. Scroll or pinch over a group of points to zoom in on it,
    double-click a point to center it, and Shift-drag to pan. **Cmd+click** a point
@@ -244,7 +257,13 @@ again.
 support (see [Limitations](#limitations)). It refuses rather than guess. The log
 explains why; **Save Log** keeps a copy.
 
-**A KmzCoMet EIC is unavailable.** The original WIFF file was moved or changed. Put
+**"…which KmzSuite cannot read. Export the file again with zlib compression or
+none."** The mzML file uses a compression method KmzSuite doesn't support, such as
+MS-Numpress. Export it again from the program that made it, with zlib compression
+or no compression. Zstandard (zstd) files from OpenMS and other programs open
+normally.
+
+**A KmzCoMet EIC is unavailable.** The original file was moved or changed. Put
 it back where it was when you ran the analysis.
 
 **A spectral search download fails.** Check your internet connection and try
@@ -279,15 +298,18 @@ rm -rf .venv
   multi-sample files whose methods differ are refused. Precursor charge, isolation
   width and activation type are not decoded.
 - **Agilent conversion** supports MassHunter TOF and Q-TOF acquisitions, MS1 and
-  targeted MS/MS, saved with profile data or as centroids only. Profile data has
+  targeted or data-dependent MS/MS, saved with profile data or as centroids only. Profile data has
   been checked against vendor-library exports on a 6545 (MassHunter B.08, negative
   targeted MS/MS) and a 6546 (MassHunter 10.1, positive MS1), and centroid-only
-  data on a 6220 and a 6546 (MassHunter 10.1). Centroid-only 6540 data (MassHunter
-  B.06.01) has been checked against the totals stored for each scan, not against a
-  vendor export. Data-dependent MS/MS and other models have not been tested.
+  data on a 6220 and a 6546 (MassHunter 10.1). Folders from MassHunter B.05 to 11.0,
+  and older ones that do not record their version, have been checked against the
+  totals stored for each scan, on 6200 series TOF and 6500 series Q-TOF models.
   Centroid-only output has no scan range, because the centroid records hold only
   the observed m/z range of each scan.
-  Triple quadrupoles, ion mobility (6560), All Ions MS/MS, older MassHunter layouts
+  When a folder from MassHunter B.05 or earlier holds both profile data and
+  centroids, its stored TIC and base peak describe the centroids; they are written
+  as stored.
+  Triple quadrupoles, ion mobility (6560), All Ions MS/MS, Revident (MassHunter 12)
   and UV (DAD) data are refused or not exported. Isolation width and activation
   type are not decoded, and Sparse Profile and mass correction are not available yet.
 - **Sparse Profile** omits weak signal (peaks that never exceed about 20 detector

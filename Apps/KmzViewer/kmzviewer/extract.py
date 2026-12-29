@@ -14,6 +14,7 @@ from typing import Callable
 import numpy as np
 
 from kmzcore.cancel import Cancelled
+from kmzcore.masses import adduct_mz, adduct_named
 from kmzviewer.model import ScanTable, Trace
 from kmzviewer.spectra import ArrayCache, SpectrumReader, read_ahead, read_arrays, sum_intensities
 
@@ -31,6 +32,8 @@ _MASS = re.compile(rf"^{_NUMBER}$")
 class MassList:
     masses: tuple[float, ...]
     ppm: float
+    # (formula, adduct) of each mass when the m/z values were calculated from formulas.
+    formulas: tuple[tuple[str, str], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -110,12 +113,24 @@ def _sum_windows(mz: np.ndarray, intensity: np.ndarray, bounds: np.ndarray) -> n
     return sums
 
 
-def parse_targets(text: str, ppm: float) -> MassList | MzRange:
+def _is_formula(token: str) -> bool:
+    return "A" <= token[:1] <= "Z"
+
+
+def is_formula_entry(text: str) -> bool:
+    """A formula starts with a capital letter; an m/z starts with a digit or a point."""
+    return any(_is_formula(part.strip()) for part in text.split(","))
+
+
+def parse_targets(text: str, ppm: float, adduct: str | None = None) -> MassList | MzRange:
+    """``adduct`` names the ion calculated for formula entries; m/z entries ignore it."""
     raw = text.strip()
     if not raw:
-        raise ValueError("Enter an m/z, a comma-separated list, or a range such as 250-300.")
+        raise ValueError("Enter an m/z, a comma-separated list, a range such as 250-300, or a formula such as C15H10O5.")
     if ppm < 0:
         raise ValueError("ppm tolerance cannot be negative.")
+    if is_formula_entry(raw):
+        return _formula_targets(raw, ppm, adduct)
     range_match = _RANGE.fullmatch(raw)
     if range_match:
         lower = float(range_match.group(1))
@@ -130,12 +145,33 @@ def parse_targets(text: str, ppm: float) -> MassList | MzRange:
             raise ValueError("The m/z list has an empty entry.")
         if not _MASS.fullmatch(token):
             raise ValueError(
-                f"Could not read '{token}'. Use commas between m/z values, or a single range such as 250-300."
+                f"Could not read '{token}'. Use commas between m/z values, a single range such as 250-300, "
+                "or formulas such as C15H10O5."
             )
         masses.append(float(token))
     if not masses:
         raise ValueError("Enter at least one m/z.")
     return MassList(tuple(masses), ppm)
+
+
+def _formula_targets(raw: str, ppm: float, adduct: str | None) -> MassList:
+    formulas = [part.strip() for part in raw.split(",")]
+    if "" in formulas:
+        raise ValueError("The formula list has an empty entry.")
+    if not all(map(_is_formula, formulas)):
+        raise ValueError("Enter formulas or m/z values, not both.")
+    if adduct is None:
+        raise ValueError("Choose an adduct for the formula.")
+    ion = adduct_named(adduct)
+    masses = tuple(adduct_mz(formula, ion) for formula in formulas)
+    return MassList(masses, ppm, tuple((formula, ion.name) for formula in formulas))
+
+
+def calculated_text(target: MassList) -> str:
+    """The calculated m/z of each formula, as shown before extraction."""
+    return "; ".join(
+        f"{formula} {adduct} → m/z {mass:.4f}" for (formula, adduct), mass in zip(target.formulas or (), target.masses)
+    ) + " (calculated, monoisotopic)"
 
 
 def describe_targets(target: MassList | MzRange, polarity: str, merge: bool, file_count: int) -> str:
@@ -148,16 +184,18 @@ def describe_targets(target: MassList | MzRange, polarity: str, merge: bool, fil
         )
     if len(target.masses) > 1 and merge:
         listed = ", ".join(format_number(mass) for mass in target.masses)
-        return (
+        described = (
             f"{file_count} file(s). One merged MS1 chromatogram per file from {listed}, "
             f"each ±{format_number(target.ppm)} ppm, {polarity_text}."
         )
-    count = len(target.masses)
-    noun = "chromatogram" if count == 1 else "chromatograms"
-    return (
-        f"{file_count} file(s). {count} MS1 {noun} per file, "
-        f"±{format_number(target.ppm)} ppm, {polarity_text}."
-    )
+    else:
+        count = len(target.masses)
+        noun = "chromatogram" if count == 1 else "chromatograms"
+        described = (
+            f"{file_count} file(s). {count} MS1 {noun} per file, "
+            f"±{format_number(target.ppm)} ppm, {polarity_text}."
+        )
+    return f"{calculated_text(target)}. {described}" if target.formulas else described
 
 
 def format_number(value: float) -> str:
@@ -229,6 +267,8 @@ def trace_plan(target: MassList | MzRange, polarity: str, merge: bool) -> list[t
         )
         return [(label, detail, [(target.lower, target.upper)])]
     windows = [ppm_window(mass, target.ppm) for mass in target.masses]
+    if target.formulas:
+        return _formula_plan(target, polarity_text, merge, windows)
     if len(windows) == 1 or not merge:
         planned = []
         for mass, window in zip(target.masses, windows):
@@ -253,6 +293,35 @@ def trace_plan(target: MassList | MzRange, polarity: str, merge: bool) -> list[t
         + ". A point that falls in two windows is counted in both."
     )
     return [(label, detail, windows)]
+
+
+def _formula_plan(target: MassList, polarity_text: str, merge: bool, windows: list) -> list:
+    """The plan of ``trace_plan`` for calculated masses; labels name the formula and adduct."""
+    ppm = format_number(target.ppm)
+    adduct = target.formulas[0][1]
+    if len(windows) == 1 or not merge:
+        return [
+            (
+                f"EIC {formula} {adduct} {mass:.4f} ±{ppm} ppm",
+                f"MS1, {polarity_text}, {formula} {adduct}, calculated monoisotopic m/z {format_number(mass)} "
+                f"±{ppm} ppm, inclusive m/z {format_number(window[0])} to {format_number(window[1])}.",
+                [window],
+            )
+            for (formula, _adduct), mass, window in zip(target.formulas, target.masses, windows)
+        ]
+    shown = " + ".join(formula for formula, _adduct in target.formulas[:4])
+    if len(windows) > 4:
+        shown = f"{len(windows)} formulas"
+    parts = [
+        f"{formula} {format_number(mass)} [{format_number(window[0])}, {format_number(window[1])}]"
+        for (formula, _adduct), mass, window in zip(target.formulas, target.masses, windows)
+    ]
+    detail = (
+        f"MS1, {polarity_text}, merged ±{ppm} ppm windows at the calculated monoisotopic m/z of {adduct}: "
+        + "; ".join(parts)
+        + ". A point that falls in two windows is counted in both."
+    )
+    return [(f"EIC {shown} {adduct} ±{ppm} ppm", detail, windows)]
 
 
 def extract_eics(
@@ -303,6 +372,10 @@ def extract_eics(
         else:
             masses = tuple(sorted(map(float, target.masses))) if merge else (float(target.masses[index]),)
             key = ("eic", polarity, "masses", masses, float(target.ppm))
+            if target.formulas:
+                # Calculated traces group by formula and adduct too, listed in the order of their masses.
+                pairs = sorted(zip(target.masses, target.formulas)) if merge else [(None, target.formulas[index])]
+                key += (tuple(formula for _mass, formula in pairs),)
         traces.append(
             Trace(
                 trace_id=trace_id,

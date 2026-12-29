@@ -43,7 +43,7 @@ def run_smoke(app, window, key, destination):
     a, b = output / 'Synthetic Ω one.mzML', output / 'Synthetic two.mzML'
     if not external:
         write_fixture(a)
-        write_fixture(b)
+        write_fixture(b, zstd=True)
         # Delivered before attach: exercises startup queue without argv emulation.
         app.sendEvent(app, QFileOpenEvent(str(a)))
     state = {'step': 0}
@@ -127,6 +127,12 @@ def run_smoke(app, window, key, destination):
                     window.open_selected()
                     assert 'synthetic-2' in window.spectrum.caption.text()
                     assert 'H2O' in window.spectrum.formula_texts()
+                    # Two fragments and a neutral loss, then the shown rows as MGF.
+                    window.fragment.setText('180, 300')
+                    window.neutral_loss.setText('18.0106')
+                    window._apply_filters()
+                    assert window.model.rowCount() == 2 and not window.filter_note.text()
+                    window.export_mgf(window.export_scans(selected=False), str(output / 'ms2.mgf'))
                 state['step'] = 2
             elif state['step'] == 2:
                 if key == 'ms1':
@@ -155,7 +161,14 @@ def run_smoke(app, window, key, destination):
                     extract = ExtractDialog([(f.file_id, f.name) for f in window.session.files.values()],
                                             window, selected_file_ids=window._selected_file_ids())
                     assert extract.checked_file_ids() == [loaded.file_id]
+                    extract.mz_edit.setText('C5H9NO')
+                    assert extract.polarity.currentData() == 'positive' and '→ m/z 100.0757' in extract.note.text()
                     extract.close()
+                    # A formula EIC: [M+H]+ of C5H9NO within 1000 ppm holds the m/z 100 points.
+                    window.extract_sync('C5H9NO', 1000., 'positive', False, [loaded.file_id], adduct='[M+H]+')
+                    formula = loaded.traces[-1]
+                    assert formula.label == 'EIC C5H9NO [M+H]+ 100.0757 ±1000 ppm' and formula.y.tolist() == [5., 8.]
+                    window.remove_traces({formula.trace_id})
                     window.set_trace_colors(selected, '#b12345')
                     assert loaded.traces[0].color == loaded.color and loaded.traces[1].color == '#b12345'
                     window.set_trace_visibility(selected, only=True)
@@ -202,6 +215,10 @@ def run_smoke(app, window, key, destination):
                     preview.show()
                     preview.grab().save(str(output / 'svg-preview.png'))
                     preview.close()
+                else:
+                    if window.runtime.job is not None:
+                        return  # The MGF export is still being written.
+                    assert (output / 'ms2.mgf').read_text(encoding='utf-8').count('BEGIN IONS') == 2
 
                 # Deliver real key events through Qt's shortcut map after focusing
                 # each plot area; exercise the packaged F shortcut independently.
@@ -355,7 +372,7 @@ def run_smoke(app, window, key, destination):
                           'spectral_offline_smoke': state.get('spectral_done') if key == 'ms1' else None,
                           'mplconfigdir': os.environ.get('MPLCONFIGDIR'),
                           'document_delivery': 'LaunchServices cold/warm' if external else 'synthetic QFileOpenEvent and busy queue',
-                          'checks': ['manual', 'notices', 'two documents', 'deduplication', 'spectrum', *sorted(state.get('f_checks', [])), 'MS1 comparison/linked zoom/percent overlay/eyes/SVG/TIC/BPC/EIC/mz filter/cached reapply/filtered SVG/Clear/grouped removal/hidden traces/type grouping/multi-close/file ordering/DAD opt-in/TWC/EWC/isoabsorbance/dual axes/autoscale/spectrum SVG' if key == 'ms1' else 'precursor filter/H2O hypothesis', 'Quit/reader cleanup']}
+                          'checks': ['manual', 'notices', 'two documents', 'deduplication', 'spectrum', *sorted(state.get('f_checks', [])), 'MS1 comparison/linked zoom/percent overlay/eyes/SVG/TIC/BPC/EIC/formula EIC/mz filter/cached reapply/filtered SVG/Clear/grouped removal/hidden traces/type grouping/multi-close/file ordering/DAD opt-in/TWC/EWC/isoabsorbance/dual axes/autoscale/spectrum SVG' if key == 'ms1' else 'precursor filter/H2O hypothesis/ion and loss filters/MGF export', 'Quit/reader cleanup']}
                 (output / 'result.json').write_text(json.dumps(result, indent=2))
                 app.exit(0)
         except Exception:

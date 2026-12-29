@@ -7,7 +7,7 @@ import sys
 
 def main():
     parser=argparse.ArgumentParser(prog='KmzCoMet')
-    parser.add_argument('paths',nargs='*',help='WIFF acquisitions or one saved .kmzcomet analysis')
+    parser.add_argument('paths',nargs='*',help='WIFF or mzML files, or one saved .kmzcomet analysis')
     parser.add_argument('--smoke-output',help=argparse.SUPPRESS)
     parser.add_argument('--smoke-input',action='append',default=[],help=argparse.SUPPRESS)
     parser.add_argument('--version',action='version',version=__import__('kmzcore.version',fromlist=['__version__']).__version__)

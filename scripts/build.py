@@ -25,9 +25,13 @@ def main():
             or platform.python_implementation() != 'CPython'
             or platform.python_version().split('.')[:len(series)] != series):
         raise SystemExit(f'The packaging baseline is macOS arm64 / CPython {".".join(series)}.')
-    from kmzconvert_core.native import ACCELERATED
+    from kmzconvert_core.native import ACCELERATED, encoder
     if not ACCELERATED:
         raise SystemExit('Shared native WIFF codec (KmzConvert/KmzCoMet) was not built; rerun the root build with the C toolchain available.')
+    name, version = encoder()
+    if name != "libdeflate":
+        raise SystemExit('The bundled libdeflate encoder is missing or failed its zlib round trip.')
+    mzml_encoder = dict(name=name, version=version)
     from kmzconvert_core.agilent import ACCELERATED as AGILENT_ACCELERATED
     if not AGILENT_ACCELERATED:
         raise SystemExit('Agilent profile decoders (KmzConvert) were not built; rerun the root build with the C toolchain available.')
@@ -90,7 +94,7 @@ def main():
     shutil.copy2(ROOT / 'resources/THIRD_PARTY_NOTICES.txt', products / 'THIRD_PARTY_NOTICES.txt')
     shutil.copy2(ROOT / 'LICENSE', products / 'LICENSE.txt')
     manifest = dict(version=__version__, build=BUILD_NUMBER, architecture=platform.machine(),
-                    python=platform.python_version(), built_utc=stamp)
+                    python=platform.python_version(), built_utc=stamp, mzml_encoder=mzml_encoder)
     if (ROOT / '.git').exists() and not git(ROOT, 'status', '--porcelain'):
         manifest.update(identity(ROOT, git(ROOT, 'rev-parse', 'HEAD').decode().strip()))
     (products / 'build.json').write_text(json.dumps(manifest, indent=2) + '\n')

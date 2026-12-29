@@ -94,6 +94,14 @@ class SpectrumView(QWidget):
         self.previous_button.setEnabled(has_previous)
         self.next_button.setEnabled(has_next)
 
+    def clear(self) -> None:
+        self._scan = self._analysis = self._user_x = None
+        self.caption.setText("Open a row to inspect an MS2 scan.")
+        self.detail.setText("")
+        self._label_items.clear()
+        self._loss_items.clear()
+        self.plot.clear()
+
     def show_scan(self, scan: Ms2Scan, analysis: SpectrumAnalysis | None, *, keep_window: bool) -> None:
         self._scan = scan
         self._analysis = analysis
@@ -328,7 +336,7 @@ def _caption(scan: Ms2Scan) -> str:
 
 
 def _assumption(scan: Ms2Scan) -> str:
-    if scan.charge is not None and scan.charge > 1:
+    if scan.charge is not None and abs(scan.charge) > 1:
         return f"Precursor charge is {scan.charge}. Precursor-to-fragment losses are not assigned."
     return "Δm/z is treated as a neutral mass, the singly charged assumption."
 

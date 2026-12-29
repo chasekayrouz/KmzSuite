@@ -27,6 +27,8 @@ from pyteomics import mzml, mzxml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from kmzcore import psi_ms
+from kmzcore.mzml_binary import BinaryArrays
 from kmzconvert.cli import main as convert  # noqa: E402
 from kmzconvert_core.agilent import CENTROID, AgilentReader, _child  # noqa: E402
 from scripts.validation.check_mzml import check  # noqa: E402
@@ -76,10 +78,15 @@ def at_precision(ours, reference):
     return np.asarray(ours).astype(width).astype(np.float64)
 
 
+class _MzML(BinaryArrays, mzml.MzML):
+    """Use the same compression declarations as the suite for external references."""
+
+
 def reference_spectra(path):
     """Reference spectra as the mzML-style dictionaries used below (mzXML is translated)."""
     if Path(path).suffix.lower() != '.mzxml':
-        return [s for s in mzml.MzML(str(path)) if s['id'].startswith('scanId=')]
+        with _MzML(str(path), cv=psi_ms.vocabulary()) as reader:
+            return [s for s in reader if s['id'].startswith('scanId=')]
     out = []
     for s in mzxml.MzXML(str(path)):
         spectrum = {'id': f"scanId={s['num']}", 'ms level': s['msLevel'],

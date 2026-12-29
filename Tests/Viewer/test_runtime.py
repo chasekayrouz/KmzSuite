@@ -161,15 +161,15 @@ def test_ms2_cancellation_inside_stream_and_fallback(tmp_path, monkeypatch):
     path = fixture_file(tmp_path / 'fallback.mzML')
     cancel = Event()
     original = index._decode_arrays
-    def decode(block):
-        result = original(block)
+    def decode(*args):
+        result = original(*args)
         cancel.set()
         return result
     monkeypatch.setattr(index, '_decode_arrays', decode)
     with pytest.raises(Cancelled):
         index.index_ms2(path, is_cancelled=cancel.is_set)
     cancel.clear()
-    monkeypatch.setattr(index, '_decode_arrays', lambda block: None)
+    monkeypatch.setattr(index, '_decode_arrays', lambda *args: None)
     closed = []
     class Reader:
         def __init__(self, path, **kwargs): pass

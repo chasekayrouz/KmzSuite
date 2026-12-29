@@ -1,11 +1,15 @@
 """Small public synthetic fixture for frozen-app validation; no acquired data."""
 from pathlib import Path
 import base64
+from compression import zstd as zstandard
 import struct
 import zlib
 
 
-def write_fixture(path, *, include_dad=False):
+def write_fixture(path, *, include_dad=False, zstd=False):
+    """``zstd`` compresses the mass spectra as newer programs do; packaged apps must read both."""
+    compress = zstandard.compress if zstd else zlib.compress
+    codec = ('MS:1003780', 'zstd compression') if zstd else ('MS:1000574', 'zlib compression')
     water = 18.01056468403
     scans = [(1, 1.0, [100., 200.], [5., 2.], 40.),
              (1, 2.0, [100., 200.], [8., 3.], 50.),
@@ -16,8 +20,8 @@ def write_fixture(path, *, include_dad=False):
     for index, (level, rt, mz, intensity, tic) in enumerate(scans):
         arrays = []
         for values, accession, name in [(mz, 'MS:1000514', 'm/z array'), (intensity, 'MS:1000515', 'intensity array')]:
-            binary = base64.b64encode(zlib.compress(struct.pack('<' + 'd' * len(values), *values))).decode()
-            arrays.append('<binaryDataArray>' + cv('MS:1000523', '64-bit float') + cv('MS:1000574', 'zlib compression') + cv(accession, name) + f'<binary>{binary}</binary></binaryDataArray>')
+            binary = base64.b64encode(compress(struct.pack('<' + 'd' * len(values), *values))).decode()
+            arrays.append('<binaryDataArray>' + cv('MS:1000523', '64-bit float') + cv(*codec) + cv(accession, name) + f'<binary>{binary}</binary></binaryDataArray>')
         precursor = '' if level == 1 else '<precursorList count="1"><precursor><selectedIonList count="1"><selectedIon>' + cv('MS:1000744', 'selected ion m/z', 300) + cv('MS:1000041', 'charge state', 1) + '</selectedIon></selectedIonList></precursor></precursorList>'
         blocks.append(f'<spectrum index="{index}" id="synthetic-{index}" defaultArrayLength="{len(mz)}">' + cv('MS:1000511', 'ms level', level) + cv('MS:1000127', 'centroid spectrum') + cv('MS:1000130', 'positive scan') + cv('MS:1000285', 'total ion current', tic) + '<scanList count="1"><scan>' + cv('MS:1000016', 'scan start time', rt, 'unitCvRef="UO" unitAccession="UO:0000031" unitName="minute"') + '</scan></scanList>' + precursor + '<binaryDataArrayList count="2">' + ''.join(arrays) + '</binaryDataArrayList></spectrum>')
     if include_dad:

@@ -2,6 +2,7 @@
 import base64
 from functools import partial
 import random
+import re
 import struct
 import threading
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from kmzconvert_core.binary import FormatError, decode_tokens
 from kmzconvert_core.mass_correction import MassCorrection, SearchSettings
 from kmzconvert_core.reader import Experiment, Scan, WiffReader
 from kmzcore import sparse_profile as sp
+from scripts.validation.check_mzml import decoded_record
 from Tests.Convert.test_native_kernels import outcome, same
 from Tests.Convert.test_parallel_writer import tokens
 
@@ -109,7 +111,12 @@ def test_templates_write_the_reference_spectra(seed):
                                    np.ones(n, np.int8)]
                         selection = options[int(rng.choice(4, p=[.6, .2, .1, .1]))]
                 expected = outcome(reference_spectrum, reference, scan, i, profile, correction, selection)
-                assert same(outcome(templates.spectrum, scan, i, profile, correction, selection), expected), (scan, profile)
+                actual = outcome(templates.spectrum, scan, i, profile, correction, selection)
+                if expected[0] == 'ok':
+                    assert actual[0] == 'ok'
+                    assert decoded_record(actual[1]) == decoded_record(expected[1]), (scan, profile)
+                else:
+                    assert same(actual, expected), (scan, profile)
                 ms1 = scan.experiment == 1
                 encoded += native.encode_spectrum(copy(fused), scan, correction if ms1 else None, selection,
                                                   profile == 'sparse' and ms1) is not None if expected[0] == 'ok' else 0
@@ -123,7 +130,8 @@ def test_templates_escape_like_elementtree():
                            rt_seconds=1e-300)
     reader = SimpleNamespace(experiments=EXPERIMENTS, arrays=lambda _: (mz, y), nominal_window_overhangs={})
     element = writer.spectrum(reader, scan, 7)
-    assert writer.Templates(reader).spectrum(scan, 7) == ET.tostring(element, encoding='utf-8') + b'\n'
+    assert decoded_record(writer.Templates(reader).spectrum(scan, 7)) == decoded_record(
+        ET.tostring(element, encoding='utf-8') + b'\n')
 
 
 def test_dad_templates_equal_elementtree():
@@ -133,25 +141,43 @@ def test_dad_templates_equal_elementtree():
     templates = writer.Templates(SimpleNamespace(dad=dad))
     for row in range(len(dad)):
         element = writer.dad_spectrum(dad, row, 40 + row)
-        assert templates.dad_spectrum(row, 40 + row) == (element.get('id'), ET.tostring(element, encoding='utf-8') + b'\n')
+        ident, data = templates.dad_spectrum(row, 40 + row)
+        assert ident == element.get('id')
+        assert decoded_record(data) == decoded_record(ET.tostring(element, encoding='utf-8') + b'\n')
+
+
+def test_record_comparison_preserves_dtype_metadata_and_checks_encoded_length():
+    from Tests.dad_fixtures import sidecars
+
+    data = writer.Templates(SimpleNamespace(dad=sidecars()[3])).dad_spectrum(0, 1)[1]
+    expected = decoded_record(data)
+    assert decoded_record(data.replace(b'64-bit float', b'64-bit integer', 1)) != expected
+    assert decoded_record(data.replace(b'unitName=', b'unitLabel=', 1)) != expected
+    invalid = re.sub(rb'encodedLength="[0-9]+"', b'encodedLength="1"', data, count=1)
+    with pytest.raises(AssertionError, match="encodedLength"):
+        decoded_record(invalid)
 
 
 @pytest.mark.parametrize('size', [0, 1, 7, 8, 1000, 65536, 300001])
-def test_deflate_base64_equals_zlib(size):
+def test_deflate_base64_inflates_exactly(size):
     rng = random.Random(size)
     payloads = [np.frombuffer(rng.randbytes(size), np.uint8), np.zeros(size, np.uint8),
                 np.sqrt(np.arange(1., size // 8 + 2))[:size // 8]]
     for data in payloads:
         texts = native.deflate_base64(data, data)
-        assert [bytes(t) for t in texts] == [base64.b64encode(zlib.compress(data.tobytes()))] * 2
+        assert [zlib.decompress(base64.b64decode(t, validate=True)) for t in texts] == [data.tobytes()] * 2
+        assert bytes(texts[0]) == bytes(texts[1])
     assert native._same_zlib()
+    assert native.encoder() == ('libdeflate', '1.26')
 
 
-def test_deflate_falls_back_to_cpython_zlib(monkeypatch):
+@pytest.mark.parametrize("bad", [None, (b"bad!",), (base64.b64encode(zlib.compress(b"wrong")),)])
+def test_deflate_falls_back_to_cpython_zlib(monkeypatch, bad):
     native._same_zlib.cache_clear()
-    monkeypatch.setattr(_native, 'zlib_runtime', lambda: 'another zlib')
+    monkeypatch.setattr(_native, 'deflate_base64', lambda *_: bad)
     try:
         assert not native._same_zlib()
+        assert native.encoder() == ('zlib', zlib.ZLIB_RUNTIME_VERSION)
         assert native.deflate_base64(np.arange(3.)) == [base64.b64encode(zlib.compress(np.arange(3.).tobytes()))]
         reader = acquisition(np.random.default_rng(1))
         assert native.encode_spectrum(reader, reader.scans[0]) is None

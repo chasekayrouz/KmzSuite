@@ -1,4 +1,4 @@
-"""MS2 streaming scan helpers must equal the plain find/regex searches they replace."""
+"""MS2 streaming scan helpers must equal the plain find searches they replace."""
 
 import random
 
@@ -21,13 +21,6 @@ def test_find_hops_equal_bytearray_find():
                 assert index._find(buf, token, start) == buf.find(token, start)
 
 
-def test_array_bodies_equal_regex_matches():
-    rng = random.Random(2)
-    for _ in range(3000):
-        block = "".join(rng.choice(PIECES) for _ in range(rng.randrange(30)))
-        assert list(index._array_bodies(block)) == [m.group(0) for m in index._ARRAY.finditer(block)]
-
-
 def _spectra(rng):
     spectra = []
     for i in range(40):
@@ -40,7 +33,7 @@ def _spectra(rng):
 
 
 @pytest.mark.parametrize("chunk", [17, 64, 211, 4096, 4 * 1024 * 1024])
-def test_scan_matches_plain_find_and_regex_at_any_chunk_size(tmp_path, monkeypatch, chunk):
+def test_scan_matches_plain_find_at_any_chunk_size(tmp_path, monkeypatch, chunk):
     path = tmp_path / "mixed.mzML"
     write_mzml(path, _spectra(random.Random(3)), chromatogram=True)
     text = path.read_text()
@@ -50,7 +43,6 @@ def test_scan_matches_plain_find_and_regex_at_any_chunk_size(tmp_path, monkeypat
     path.write_text(text[:start] + text[text.index("</binaryDataArrayList>", start) + 21:])
     new = index.index_ms2(path, chunk_size=chunk)
     monkeypatch.setattr(index, "_find", lambda buf, token, start=0: buf.find(token, start))
-    monkeypatch.setattr(index, "_array_bodies", lambda block: (m.group(0) for m in index._ARRAY.finditer(block)))
     old = index.index_ms2(path, chunk_size=chunk)
     assert len(new) == len(old) > 0
     for a, b in zip(new, old):

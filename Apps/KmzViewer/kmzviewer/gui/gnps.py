@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import QObject
 
 from kmzcore.cancel import Cancelled
-from kmzcore.runtime.qt import WindowRuntime
+from kmzcore.runtime.qt import WindowRuntime, save_path
 from kmzcore.theme import INK
 from kmzviewer.gnps import (
     SearchSettings, check_cancel, finite, load_analysis, matching_scans,
@@ -531,10 +531,9 @@ class GnpsWindow(QMainWindow):
     def save_dialog(self):
         if self.analysis is None:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Save GNPS analysis", self.saved_path or "GNPS analysis.kmzgnps", "KmzViewer GNPS analysis (*.kmzgnps)")
+        path = save_path(self, "Save GNPS analysis", self.saved_path or "GNPS analysis.kmzgnps",
+                         "KmzViewer GNPS analysis (*.kmzgnps)", ".kmzgnps")
         if path:
-            if not path.lower().endswith(".kmzgnps"):
-                path += ".kmzgnps"
             try:
                 save_analysis(path, self.analysis)
                 self.saved_path = path

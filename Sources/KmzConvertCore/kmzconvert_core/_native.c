@@ -3,13 +3,13 @@
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
-#include <zlib.h>
+#include "libdeflate.h"
 
 /* Faithful acceleration of kmzconvert_core.binary (scan_metadata, decode_tokens,
  * measure_spectrum, frame_profile), mass_correction.MassCorrection.correct,
- * kmzcore.sparse_profile (source_sampling_check v3, rescue_selection), zlib and
+ * kmzcore.sparse_profile (source_sampling_check v3, rescue_selection), libdeflate and
  * base64; see those modules and THIRD_PARTY.md for the codec's provenance.
- * Results must equal the Python/NumPy references bit for bit, so floating-point
+ * Numeric results must equal the Python/NumPy references bit for bit, so floating-point
  * contraction stays disabled. Every GIL-free loop reads only immutable bytes
  * arguments (or private copies) and writes only private allocations. */
 #pragma STDC FP_CONTRACT OFF
@@ -770,30 +770,21 @@ static int sample(const double *mz, const double *y, Py_ssize_t n, const char *p
     return state;
 }
 
-/* zlib.compress(data) as CPython's zlib_compress_impl configures the stream (level
- * Z_DEFAULT_COMPRESSION, MAX_WBITS, memory level 8, default strategy; all input
- * with Z_FINISH, so output chunking cannot change the bytes), then base64.
- * NULL when one deflateBound pass cannot complete. */
-static char *deflate64(const void *in, Py_ssize_t n, Py_ssize_t *size)
+/* One private compressor per call, reused across that call's arrays. Both
+ * callers allocate, compress and free while the GIL is released. */
+static char *deflate64(struct libdeflate_compressor *encoder, const void *in,
+                       Py_ssize_t n, Py_ssize_t *size)
 {
-    z_stream z;
-    memset(&z, 0, sizeof z);
-    if ((uint64_t)n > UINT_MAX/2 || deflateInit2(&z, Z_DEFAULT_COMPRESSION, Z_DEFLATED, MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK)
-        return NULL;
-    uLong bound = deflateBound(&z, (uLong)n);
-    unsigned char *packed = bound <= UINT_MAX ? PyMem_RawMalloc(bound) : NULL;
+    size_t bound = libdeflate_zlib_compress_bound(encoder, (size_t)n);
+    unsigned char *packed = PyMem_RawMalloc(bound);
+    if (!packed) return NULL;
+    size_t length = libdeflate_zlib_compress(encoder, in, (size_t)n, packed, bound);
     char *text = NULL;
-    if (packed) {
-        z.next_in = (Bytef *)in;
-        z.avail_in = (uInt)n;
-        z.next_out = packed;
-        z.avail_out = (uInt)bound;
-        if (deflate(&z, Z_FINISH) == Z_STREAM_END) {
-            *size = (Py_ssize_t)(z.total_out + 2) / 3 * 4;
-            if ((text = PyMem_RawMalloc(*size))) base64(packed, (Py_ssize_t)z.total_out, (unsigned char *)text);
-        }
+    if (length && length <= PY_SSIZE_T_MAX / 4 * 3) {
+        *size = (Py_ssize_t)(length + 2) / 3 * 4;
+        text = PyMem_RawMalloc(*size);
+        if (text) base64(packed, (Py_ssize_t)length, (unsigned char *)text);
     }
-    deflateEnd(&z);
     PyMem_RawFree(packed);
     return text;
 }
@@ -830,8 +821,13 @@ static PyObject *encode_spectrum(PyObject *self, PyObject *args)
             y = s.kept + s.retained;
             points = s.retained;
         }
-        if (!state && (!(texts[0] = deflate64(mz, 8*points, &sizes[0])) || !(texts[1] = deflate64(y, 8*points, &sizes[1]))))
-            state = 1;
+        if (!state) {
+            struct libdeflate_compressor *encoder = libdeflate_alloc_compressor(6);
+            if (!encoder || !(texts[0] = deflate64(encoder, mz, 8*points, &sizes[0])) ||
+                            !(texts[1] = deflate64(encoder, y, 8*points, &sizes[1])))
+                state = 1;
+            libdeflate_free_compressor(encoder);
+        }
     }
     Py_END_ALLOW_THREADS
     PyMem_RawFree(p.mz); PyMem_RawFree(p.y); PyMem_RawFree(s.kept);
@@ -848,7 +844,7 @@ static PyObject *encode_spectrum(PyObject *self, PyObject *args)
     return complete(&p, tail);
 }
 
-/* base64.b64encode(zlib.compress(data)) of up to four immutable bytes with one GIL
+/* Base64 zlib streams for up to four immutable bytes objects with one GIL
  * release, as a tuple of Buffers; None if zlib fails. */
 static PyObject *deflate_base64(PyObject *self, PyObject *args)
 {
@@ -872,10 +868,12 @@ static PyObject *deflate_base64(PyObject *self, PyObject *args)
         lengths[i] = PyBytes_GET_SIZE(item);
     }
     int failed = 0;
-    /* Like zlib.compress, always without the GIL: deflate setup alone outweighs the hand-off. */
     Py_BEGIN_ALLOW_THREADS
-    for (Py_ssize_t i = 0; i < count; i++)
-        failed |= !(texts[i] = deflate64(data[i], lengths[i], &sizes[i]));
+    struct libdeflate_compressor *encoder = libdeflate_alloc_compressor(6);
+    failed = !encoder;
+    for (Py_ssize_t i = 0; i < count && !failed; i++)
+        failed = !(texts[i] = deflate64(encoder, data[i], lengths[i], &sizes[i]));
+    libdeflate_free_compressor(encoder);
     Py_END_ALLOW_THREADS
     if (failed) { result = Py_NewRef(Py_None); goto done; }
     if (!(result = PyTuple_New(count))) goto done;
@@ -890,18 +888,11 @@ done:
     return result;
 }
 
-static PyObject *zlib_runtime(PyObject *self, PyObject *unused)
-{
-    (void)self; (void)unused;
-    return PyUnicode_FromString(zlibVersion());
-}
-
 static PyMethodDef methods[] = {
     {"profile_spectrum", profile_spectrum, METH_VARARGS, "Guard head and framed (scaled) m/z and intensity Buffers of one immutable block, else None."},
     {"profile_regions", profile_regions, METH_VARARGS, "Guard head and Sparse Profile v3 candidate regions of one immutable block, else None."},
     {"encode_spectrum", encode_spectrum, METH_VARARGS, "Guard head and base64 zlib arrays (optionally the Sparse Profile v3 subset) of one block, else None."},
-    {"deflate_base64", deflate_base64, METH_VARARGS, "base64 of zlib.compress for each immutable bytes argument, as Buffers, else None."},
-    {"zlib_runtime", zlib_runtime, METH_NOARGS, "Runtime version of the zlib library linked here."},
+    {"deflate_base64", deflate_base64, METH_VARARGS, "Base64 zlib stream for each immutable bytes argument, as Buffers, else None."},
     {"scan_metadata", scan_metadata, METH_VARARGS, "Calibration and checkpoints of a qualified scan preamble, else None."},
     {"decode_tokens", decode_tokens, METH_O, "Decode immutable WIFF bytes to owned native int64/float64 buffers."},
     {"rescue_selection", rescue_selection, METH_VARARGS, "Chosen flags (bytearray) for ordered finite candidate spans (bytes), else None."},
@@ -911,5 +902,8 @@ static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "_native", NULL, -1, 
 PyMODINIT_FUNC PyInit__native(void)
 {
     if (PyType_Ready(&BufferType) < 0) return NULL;
-    return PyModule_Create(&module);
+    PyObject *m = PyModule_Create(&module);
+    if (m && PyModule_AddStringConstant(m, "LIBDEFLATE_VERSION", LIBDEFLATE_VERSION_STRING) < 0)
+        Py_CLEAR(m);
+    return m;
 }

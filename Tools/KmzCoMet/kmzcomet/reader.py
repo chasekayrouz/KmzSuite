@@ -10,7 +10,7 @@ import numpy as np
 from kmzcore import psi_ms
 from kmzcore.mzml import require_current_input
 from kmzcore.qualified import qualified
-from kmzcore.sparse_profile import read_provenance
+from kmzcore.sparse_profile import declares_sparse_profile
 from .model import Scan
 from .sources import ordered_finite
 
@@ -34,12 +34,13 @@ def _unit_mzml():
         if "UnitMzML" not in globals():
             from pyteomics import mzml
 
-            class UnitMzML(mzml.MzML):
-                def _handle_binary(self, info, **kwargs):
-                    unit = str(getattr(info.get("intensity array"), "unit_info", "") or "unknown")
-                    result = super()._handle_binary(info, **kwargs)
-                    result["intensity unit"] = unit
-                    return result
+            from kmzcore.mzml_binary import BinaryArrays
+
+            class UnitMzML(BinaryArrays, mzml.MzML):
+                def _array_units(self, spec):
+                    if spec.name == "intensity array":
+                        return {"intensity unit": str(self._param_unit_info(spec.attrs) or "unknown")}
+                    return {}
 
             globals()["UnitMzML"] = UnitMzML
         return globals()["UnitMzML"]
@@ -61,8 +62,8 @@ class _Decoding:
 
 
 class _DeferredDecoding:
-    """Mixin for a ``UnitMzML`` whose base64/zlib decoding of larger arrays (pyteomics'
-    own ``decode_data_array``, a pure function of the element's text) runs on ``pool``.
+    """Mixin for a ``UnitMzML`` whose decoding of larger arrays from their
+    detached payload and declaration runs on ``pool``.
     Parsed spectra hold placeholders, listed in ``decoding`` in parse order, until
     ``finish`` converts each decoded result exactly as an immediate decode would have."""
 
@@ -71,7 +72,7 @@ class _DeferredDecoding:
         super().__init__(*args, **kwargs)
 
     def decode_data_array(self, source, compression_type=None, dtype=np.float64):
-        if len(source) < DEFER_CHARS:  # Not worth a thread hand-off: decode now.
+        if len(source or "") < DEFER_CHARS:  # Not worth a thread hand-off: decode now.
             return super().decode_data_array(source, compression_type, dtype)
         array = _Decoding(self._pool.submit(super().decode_data_array, source, compression_type, dtype))
         self.decoding.append(array)
@@ -156,10 +157,15 @@ def spectra(path):
             pool.shutdown(cancel_futures=True)
 
 
-def iter_scans(path: Path):
+def require_supported(path: Path):
+    """Refuse obsolete conversions and Sparse Profile from the metadata before any spectrum."""
     require_current_input(path)
-    if read_provenance(path).methods:
+    if declares_sparse_profile(path):
         raise ValueError("Sparse Profile input is not qualified for KmzCoMet; use Full Profile")
+
+
+def iter_scans(path: Path):
+    require_supported(path)
     previous = {}
     with closing(spectra(path)) as reader:
         for spectrum in reader:

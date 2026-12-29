@@ -1,9 +1,11 @@
 """Validate mzML against a local official XSD and PSI-MS controlled vocabulary."""
+import base64
 import json
 import hashlib
 from pathlib import Path
 import re
 import sys
+import zlib
 
 from lxml import etree
 
@@ -57,6 +59,57 @@ def check_index(path):
             remaining -= len(chunk)
         assert digest.hexdigest() == checksum_match[1].decode(), 'mzML checksum mismatch'
         return {'indexed': True, 'offsets_verified': counts, 'checksum_valid': True}
+
+
+def decoded_record(data):
+    """Compare writer records as literal XML plus ordered, independently inflated bytes.
+
+    The production writer emits one spectrum/chromatogram per line. Preserve
+    whitespace, numeric spelling, dtype, units and every other metadata byte.
+    Check encodedLength itself before removing its digits from the comparison.
+    """
+    fields = []
+    at = 0
+    for binary in re.finditer(rb'<(?:\w+:)?binary>([^<]*)</(?:\w+:)?binary>', data):
+        prefix = data[at:binary.start(1)]
+        if not fields:
+            count = int(re.search(rb' defaultArrayLength="([0-9]+)"', prefix)[1])
+        length = re.search(rb'<(?:\w+:)?binaryDataArray encodedLength="([0-9]+)"', prefix)
+        payload = binary[1]
+        assert length and int(length[1]) == len(payload), 'Incorrect encodedLength'
+        assert b'MS:1000574' in prefix[length.end():], 'Expected a zlib stream'
+        inflater = zlib.decompressobj()
+        raw = inflater.decompress(base64.b64decode(payload, validate=True), 8 * count + 1)
+        assert inflater.eof and not inflater.unused_data, 'Invalid zlib stream'
+        assert len(raw) == 8 * count, 'Incorrect array length for a converter record'
+        fields.extend((prefix[:length.start(1)] + prefix[length.end(1):], raw))
+        at = binary.end(1)
+    return (*fields, data[at:])
+
+
+def assert_same_mzml(first, second):
+    """Check the two complete indexed writer outputs, allowing only codec-dependent changes."""
+    left, right = check_index(first), check_index(second)
+    assert left == right and left['indexed'], 'Different or absent indexed mzML records'
+    counts = {'spectrum': 0, 'chromatogram': 0}
+
+    def record(line):
+        if line.startswith((b'<spectrum ', b'<chromatogram ')):
+            return decoded_record(line)
+        if line.lstrip().startswith(b'<offset '):
+            return re.sub(rb'(?<=>)[0-9]+(?=</offset>)', b'', line)
+        if line.startswith(b'<indexListOffset>'):
+            return re.sub(rb'(?<=<indexListOffset>)[0-9]+(?=</indexListOffset>)', b'', line)
+        if line.startswith(b'<fileChecksum>'):
+            return re.sub(rb'(?<=<fileChecksum>)[a-f0-9]{40}(?=</fileChecksum>)', b'', line)
+        return line
+
+    with Path(first).open('rb') as a, Path(second).open('rb') as b:
+        for line_no, (x, y) in enumerate(zip(a, b, strict=True), 1):
+            assert record(x) == record(y), f'mzML metadata or decoded bytes differ at line {line_no}'
+            for kind in counts:
+                counts[kind] += x.startswith(f'<{kind} '.encode())
+    assert counts == left['offsets_verified'], 'Incomplete index'
 
 
 def check(path, schema_path, obo_path):

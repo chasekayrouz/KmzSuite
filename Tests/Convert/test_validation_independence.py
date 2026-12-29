@@ -12,6 +12,7 @@ import pytest
 
 from kmzconvert_core import native, writer
 from kmzconvert_core.reader import WiffReader
+from scripts.validation.check_mzml import assert_same_mzml
 from Tests.Convert.test_parallel_writer import acquisition, correction  # noqa: F401 (fixture)
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -100,4 +101,6 @@ def test_the_wrong_kernel_really_changes_production_output(acquisition, tmp_path
         wrong = writer.write_mzml(reader, tmp_path / 'wrong.mzML')
     with WiffReader(acquisition) as reader:
         reference = writer.write_mzml(reader, tmp_path / 'reference.mzML')  # Never the (wrong) extension.
-    assert right.read_bytes() == reference.read_bytes() != wrong.read_bytes()
+    assert_same_mzml(right, reference)
+    with pytest.raises(AssertionError, match="decoded bytes"):
+        assert_same_mzml(wrong, reference)

@@ -1,14 +1,13 @@
 """Index MS2 scans from mzML. MS1 peak arrays are skipped.
 
-Common zlib and uncompressed float arrays are decoded in the same pass.
-Anything else is filled afterwards by pyteomics for that scan only.
+Check array declarations on every scan. Decode accepted MS2 scans in the same
+pass, using pyteomics for XML requiring the surrounding document.
 """
 
 from __future__ import annotations
 
-import base64
 import re
-import zlib
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Callable
 
@@ -23,13 +22,15 @@ def _check_cancel(callback):
         raise Cancelled()
 from kmz2viewer.peaks import base_peak, local_maxima_mask, total_intensity
 from kmzcore.mzml import looks_like_mzml, require_current_input
+from kmzcore.mzml_binary import ArrayHeaders, BinaryArrays, inline_groups, resolve
 
 _OPEN = b"<spectrum"
 _CLOSE = b"</spectrum>"
 _CLOSE_LEN = len(_CLOSE)
 _CV = re.compile(r"<cvParam\b([^>]*)/?>")
+_ION = re.compile(r"<selectedIon\b.*?</selectedIon>", re.S)
+_LENGTH = re.compile(rb'<spectrum\b[^>]*?\bdefaultArrayLength="([0-9]+)"')
 _ATTR = re.compile(r'([A-Za-z_:][\w:.-]*)="([^"]*)"')
-_ARRAY = re.compile(r"<binaryDataArray\b.*?</binaryDataArray>", re.S)
 _MINUTE_UNITS = {"uo:0000031", "minute", "minutes", "min"}
 _SECOND_UNITS = {"uo:0000010", "second", "seconds", "sec", "s"}
 
@@ -57,6 +58,7 @@ def index_ms2(
                 raise Cancelled()
             chunk = handle.read(chunk_size)
             read += len(chunk)
+            scanner.arrays.feed(chunk, _find, final=not chunk)
             scanner.feed(chunk, final=not chunk)
             if on_progress is not None:
                 on_progress(min(read, size), size)
@@ -73,12 +75,14 @@ class _Ms2Scanner:
         self.is_cancelled = is_cancelled
         self.accept_header = accept_header
         self.path = path
+        self.arrays = ArrayHeaders(path, is_cancelled)
         self.file_name = file_name
         self.buf = bytearray()
         self.skipping = False
         self.holding: bytearray | None = None
         self.scans: list[Ms2Scan] = []
         self.pending: list[Ms2Scan] = []
+        self.declared: dict = {}
 
     def feed(self, data: bytes, final: bool = False) -> None:
         if data:
@@ -110,7 +114,7 @@ class _Ms2Scanner:
                     raise ValueError("The mzML file ends inside a spectrum header.")
                 return
             header_end = binary_at if binary_at >= 0 else close_at
-            header = bytes(self.buf[:header_end])
+            header = inline_groups(bytes(self.buf[:header_end]), self.arrays.groups)
             level = _ms_level(header)
             if level != 2:
                 if close_at >= 0:
@@ -148,7 +152,7 @@ class _Ms2Scanner:
         self.holding = None
         self.buf.extend(rest)
         header_end = block.find(b"<binary")
-        header = block[: header_end if header_end >= 0 else len(block)]
+        header = inline_groups(block[: header_end if header_end >= 0 else len(block)], self.arrays.groups)
         self._store(header, block)
         return True
 
@@ -169,7 +173,7 @@ class _Ms2Scanner:
         meta = _parse_ms2_header(header)
         if self.accept_header is not None and not self.accept_header(meta):
             return
-        decoded = _decode_arrays(block.decode("utf-8", "replace"))
+        decoded = _decode_arrays(block, self.arrays.groups, self.declared, meta["scan_id"])
         _check_cancel(self.is_cancelled)
         scan = _make_scan(self.path, self.file_name, meta, decoded)
         if decoded is None:
@@ -185,7 +189,10 @@ def _make_scan(path: str, file_name: str, meta: dict, arrays: tuple[np.ndarray, 
         mz, intensity = arrays
     peak_mz, peak_intensity = base_peak(mz, intensity)
     stored_tic = meta.get("tic")
-    tic = float(stored_tic) if stored_tic is not None and np.isfinite(stored_tic) else total_intensity(intensity)
+    if stored_tic is not None and np.isfinite(stored_tic):
+        tic = float(stored_tic)
+    else:
+        tic = float("nan") if arrays is None else total_intensity(intensity)  # Filled in with the arrays.
     if meta["centroid"]:
         n_peaks = int(np.sum(np.isfinite(intensity) & (intensity > 0)))
     else:
@@ -218,7 +225,10 @@ def _fill_with_pyteomics(path: Path, pending: list[Ms2Scan], is_cancelled=None) 
     from kmzcore import psi_ms
 
     _check_cancel(is_cancelled)
-    with mzml.MzML(str(path), cv=psi_ms.vocabulary()) as reader:
+    class Reader(BinaryArrays, mzml.MzML):
+        pass
+
+    with Reader(str(path), cv=psi_ms.vocabulary()) as reader:
         for scan in pending:
             _check_cancel(is_cancelled)
             spectrum = reader.get_by_index(scan.spectrum_index)
@@ -278,16 +288,23 @@ def _parse_ms2_header(header: bytes) -> dict:
             polarity = 1
         elif accession == "MS:1000129":
             polarity = -1
-        elif accession == "MS:1000744" and precursor is None and value:
-            precursor = float(value)
         elif accession == "MS:1000827" and isolation_target is None and value:
             isolation_target = float(value)
+        elif accession == "MS:1000045" and collision_energy is None and value:
+            collision_energy = float(value)
+    # With several selected ions, take m/z, charge and intensity from the same one.
+    ions = _ION.findall(text)
+    ion = next((ion for ion in ions if "MS:1000744" in ion), ions[0] if ions else text)
+    for match in _CV.finditer(ion):
+        attrs = dict(_ATTR.findall(match.group(1)))
+        accession = attrs.get("accession", "")
+        value = attrs.get("value")
+        if accession == "MS:1000744" and precursor is None and value:
+            precursor = float(value)
         elif accession == "MS:1000041" and charge is None and value:
             charge = int(float(value))
         elif accession == "MS:1000042" and precursor_intensity is None and value:
             precursor_intensity = float(value)
-        elif accession == "MS:1000045" and collision_energy is None and value:
-            collision_energy = float(value)
     if saw_centroid and not saw_profile:
         centroid = True
     index_text = open_attrs.get("index")
@@ -319,56 +336,59 @@ def _to_minutes(value: float, unit: str) -> float:
     raise ValueError(f"Unsupported scan start time unit: {unit}")
 
 
-def _decode_arrays(block: str) -> tuple[np.ndarray, np.ndarray] | None:
-    found: dict[str, np.ndarray] = {}
-    for body in _array_bodies(block):
-        if "MS:1000514" in body:
-            kind = "mz"
-        elif "MS:1000515" in body:
-            kind = "intensity"
-        else:
-            continue
-        if "MS:1002746" in body or "MS:1002747" in body or "MS:1002748" in body:
-            return None
-        if "MS:1000523" in body:
-            dtype = np.dtype("<f8")
-        elif "MS:1000521" in body:
-            dtype = np.dtype("<f4")
-        else:
-            return None
-        if "MS:1000574" not in body and "MS:1000576" not in body and "compression" in body.lower():
-            return None
-        binary = re.search(r"<binary>([^<]*)</binary>", body)
-        payload = "" if binary is None else binary.group(1).strip()
-        if not payload:
-            found[kind] = np.array([], dtype=np.float64)
-            continue
-        raw = base64.b64decode(payload)
-        if "MS:1000574" in body:
-            raw = zlib.decompress(raw)
-        count = len(raw) // dtype.itemsize
-        found[kind] = np.frombuffer(raw[: count * dtype.itemsize], dtype=dtype).astype(np.float64, copy=True)
-    if "mz" not in found or "intensity" not in found:
+def _decode_arrays(block, groups, declared, ident):
+    """m/z and intensity, or None when the spectrum must be read with its whole document."""
+    found = _plain_arrays(block, groups, declared, ident)
+    return _parsed_arrays(block, groups) if found is None else found
+
+
+def _plain_arrays(block, groups, declared, ident):
+    """The arrays of ordinary markup, resolving each distinct declaration once; otherwise None."""
+    count = _LENGTH.match(block)
+    if count is None or b"<!" in block:
         return None
-    return found["mz"], found["intensity"]
+    found = {}
+    at = block.find(b"<binaryDataArray ")
+    while at >= 0:
+        opened = block.find(b">", at) + 1
+        stop = block.find(b"<binary>", opened)
+        end = block.find(b"<", stop + 8)
+        if stop < 0 or b"arrayLength" in block[at:opened] or not block.startswith(b"</binary>", end):
+            return None
+        params = block[opened:stop]
+        if params not in declared:
+            if len(declared) >= 256:
+                declared.clear()
+            try:
+                declared[params] = resolve(ET.fromstring(b"<array>" + params + b"</array>"), groups, ident, read_only=True)
+            except ET.ParseError:
+                return None
+        spec = declared[params]
+        if spec is not None and spec.name in ("m/z array", "intensity array"):
+            values = spec.decode(block[stop + 8:end], count[1], ident)
+            found[spec.name] = values.astype(np.float64, copy=False)
+        at = block.find(b"<binaryDataArray ", end)
+    if len(found) != 2:
+        return None
+    return found["m/z array"], found["intensity array"]
 
 
-def _array_bodies(block: str):
-    """The _ARRAY.finditer() matches, without lazy-regex scanning of payloads."""
-    start = 0
-    while True:
-        found = block.find("<binaryDataArray", start)
-        if found < 0:
-            return
-        after = found + 16
-        if after < len(block) and (block[after].isalnum() or block[after] == "_"):
-            start = found + 1  # not at a \b word boundary
-            continue
-        end = block.find("</binaryDataArray>", after)
-        if end < 0:
-            return
-        yield block[found : end + 18]
-        start = end + 18
+def _parsed_arrays(block, groups):
+    try:
+        spectrum = ET.fromstring(block)
+    except ET.ParseError:
+        return None  # e.g. a namespace prefix declared by an enclosing element
+    found = {}
+    ident = spectrum.get("id", "unknown scan")
+    for array in spectrum.iterfind(".//{*}binaryDataArray"):
+        spec = resolve(array, groups, ident, read_only=True)
+        if spec is not None and spec.name in ("m/z array", "intensity array"):
+            length = array.get("arrayLength", spectrum.get("defaultArrayLength"))
+            values = spec.decode(array.findtext("{*}binary"), length, ident)
+            found[spec.name] = values.astype(np.float64, copy=False)
+    if "m/z array" not in found or "intensity array" not in found:
+        return None
+    return found["m/z array"], found["intensity array"]
 
 
 def _find(buf: bytearray, token: bytes, start: int = 0) -> int:

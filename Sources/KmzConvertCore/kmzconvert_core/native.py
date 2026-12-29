@@ -4,13 +4,11 @@
 ``binary.scan_metadata`` (CoMet EICs share the decoder). For the converter's
 ``NativeWiffReader`` only, ``reader_arrays``, ``measured_regions`` and
 ``encode_spectrum`` decode, measure, frame, correct, sample (Sparse Profile v3)
-and compress one spectrum in a single GIL-free call over its immutable block. They
-equal the interpreted composition (``WiffReader.arrays``, ``MassCorrection.correct``,
-``kmzcore.sparse_profile``, ``zlib``/``base64``) and fall back to it without the
-extension or wherever the reference must decide. Every other reader, including
-the plain ``WiffReader`` that validators use, takes the interpreted path. So does
-every reader with a NumPy other than the qualified one, whose semantics the
-kernels reproduce; compression additionally requires CPython's zlib.
+and compress one spectrum in a single GIL-free call over its immutable block.
+Decoded bytes match the interpreted composition. Plain WiffReader and validator
+adapters keep Python serialization. Production WIFF and Agilent arrays use the
+bundled zlib encoder after an independent round trip. Unqualified NumPy versions
+or a missing extension select the interpreted path.
 """
 import base64
 from collections import deque
@@ -92,17 +90,29 @@ def rescue_selection(sequence):
 
 @cache
 def _same_zlib():
-    """The extension links CPython's zlib: same runtime version and identical streams on a probe."""
-    if _native is None or _native.zlib_runtime() != zlib.ZLIB_RUNTIME_VERSION:
+    """Trust the compiled encoder only after an independent Python zlib round trip."""
+    if not getattr(_native, "LIBDEFLATE_VERSION", None):
         return False
     probe = np.sqrt(np.arange(1, 4097, dtype=np.float64))
     probe = np.concatenate([probe, np.where(np.arange(4096) % 7, 0., probe[::-1])]).tobytes()
-    encoded = _native.deflate_base64(probe)
-    return encoded is not None and bytes(encoded[0]) == base64.b64encode(zlib.compress(probe))
+    try:
+        encoded, = _native.deflate_base64(probe)
+        stream = zlib.decompressobj()
+        decoded = stream.decompress(base64.b64decode(encoded, validate=True), len(probe) + 1)
+        return stream.eof and not stream.unused_data and decoded == probe
+    except (AttributeError, RuntimeError, TypeError, ValueError, zlib.error):
+        return False
+
+
+def encoder():
+    """Name and version of the encoder selected for production mzML files."""
+    if _native is not None and _same_zlib():
+        return "libdeflate", _native.LIBDEFLATE_VERSION
+    return "zlib", zlib.ZLIB_RUNTIME_VERSION
 
 
 def deflate_base64(*arrays):
-    """``base64.b64encode(zlib.compress(array))`` for up to four arrays, as bytes-like objects."""
+    """Standard base64-encoded zlib streams for up to four arrays, as bytes-like objects."""
     data = [np.ascontiguousarray(array).tobytes() for array in arrays]
     encoded = _native.deflate_base64(*data) if _native is not None and _same_zlib() else None
     return [base64.b64encode(zlib.compress(item)) for item in data] if encoded is None else encoded
@@ -179,10 +189,15 @@ def encode_spectrum(reader, scan, correction=None, selection=None, sparse=False)
     return points, mz, intensity, check
 
 
+def production(reader):
+    """Plain WiffReader and validator adapters retain independent Python serialization."""
+    return isinstance(reader, (NativeWiffReader, AgilentReader))
+
+
 def workers(reader):
     """The converter's WIFF and Agilent readers convert spectra on worker threads;
     their native decoders and zlib release the GIL."""
-    return min(16, os.process_cpu_count() or 1) if isinstance(reader, (NativeWiffReader, AgilentReader)) else 0
+    return min(16, os.process_cpu_count() or 1) if production(reader) else 0
 
 
 class _Interrupts:

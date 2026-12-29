@@ -49,17 +49,17 @@ def example_result(directory=None):
 def _example_sources(result,directory):
     """Small generic full-run EIC inputs, created only for this smoke run."""
     import base64
+    from compression import zstd  # The packaged reader must have it.
     from copy import deepcopy
     import math
     import struct
     import xml.etree.ElementTree as ET
-    import zlib
     from kmzcomet.engine import file_hash
     from kmzcore.runtime.synthetic import write_fixture
     directory.mkdir(parents=True,exist_ok=True)
     ns='{http://psi.hupo.org/ms/mzml}'
     for column,sample in enumerate(result.samples):
-        path=directory/(sample.path.stem+'.mzML');write_fixture(path)
+        path=directory/(sample.path.stem+'.mzML');write_fixture(path,zstd=True)
         tree=ET.parse(path);spectra=tree.find('.//'+ns+'spectrumList')
         template=deepcopy(spectra[0]);spectra.clear();spectra.set('count','121')
         for index in range(121):
@@ -71,7 +71,7 @@ def _example_sources(result,directory):
             values=[(result.measurements[column][i].height or 0.)*math.exp(-.5*((rt-f.rt)/.08)**2)
                     for i,f in enumerate(result.features)]
             for array,data in zip(arrays,([f.mz for f in result.features],values)):
-                array.find(ns+'binary').text=base64.b64encode(zlib.compress(struct.pack('<'+'d'*len(data),*data))).decode()
+                array.find(ns+'binary').text=base64.b64encode(zstd.compress(struct.pack('<'+'d'*len(data),*data))).decode()
                 for cv in array.findall(ns+'cvParam'):
                     if cv.get('accession')=='MS:1000515':
                         cv.set('unitCvRef','MS');cv.set('unitAccession','MS:1000131');cv.set('unitName','number of detector counts')
@@ -228,6 +228,16 @@ def run_smoke(app,window,output,inputs=()):
                 from .dialogs import DetailsDialog
                 details=DetailsDialog(window.result,window);details.show();details.grab().save(str(output/'details.png'));details.close()
                 state['checks']+=['full Excel export','secondary result views','bundled manual']
+                if inputs:finish(True);return
+                state['sources']=[sample.path for sample in window.result.samples]
+                window.clear_inputs();window.open_paths(state['sources']);state['phase']='mzml'
+            elif phase=='mzml':
+                assert [(s.path,s.sample_id) for s in window.inputs]==[(p.resolve(),None) for p in state['sources']]
+                window.start_analysis();state['phase']='mzml-analysis'
+            elif phase=='mzml-analysis':
+                assert [s.path for s in window.result.samples]==[p.resolve() for p in state['sources']]
+                assert window.result.analysis_id!=state['original']['analysis']['analysis_id'] and window.result.features
+                state['checks'].append('mzML files added and analyzed in the app')
                 finish(True)
         except Exception as error:finish(False,str(error))
     timer.timeout.connect(tick);timer.start()

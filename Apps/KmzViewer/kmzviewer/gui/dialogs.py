@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -19,7 +19,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from kmzviewer.extract import MzRange, describe_targets, parse_targets
+from kmzcore.masses import ADDUCTS, adduct_named
+from kmzviewer.extract import MzRange, describe_targets, is_formula_entry, parse_targets
 from kmzviewer.dad import IsoabsorbanceExtraction, WavelengthBand, WavelengthExtraction
 
 
@@ -63,6 +64,13 @@ class Ms2FilesDialog(QDialog):
             super().accept()
 
 
+_EXTRACT_HELP = (
+    "ppm applies to one m/z, a comma-separated list, or the m/z calculated from formulas such as "
+    "C15H10O5 for the chosen adduct. An explicit range such as 250-300 sums that interval and does "
+    "not use ppm. MS level is MS1."
+)
+
+
 class ExtractDialog(QDialog):
     def __init__(self, files: list[tuple[int, str]], parent=None, *, selected_file_ids=None) -> None:
         super().__init__(parent)
@@ -71,7 +79,15 @@ class ExtractDialog(QDialog):
         self._target = None
 
         self.mz_edit = QLineEdit()
-        self.mz_edit.setPlaceholderText("273.1559, 301.1412    or    250-300")
+        self.mz_edit.setPlaceholderText("273.1559, 301.1412    250-300    C15H10O5")
+        self.mz_edit.setAccessibleName("m/z or formula")
+        self.adduct = QComboBox()
+        self.adduct.setAccessibleName("Adduct")
+        self.adduct.setToolTip("The ion whose monoisotopic m/z is calculated from each formula.")
+        for adduct in ADDUCTS:
+            self.adduct.addItem(adduct.name, adduct.name)
+        self.adduct.insertSeparator(sum(adduct.charge > 0 for adduct in ADDUCTS))
+        self.adduct.setEnabled(False)
         self.ppm = QDoubleSpinBox()
         self.ppm.setRange(0.0, 1_000_000.0)
         self.ppm.setDecimals(4)
@@ -100,18 +116,19 @@ class ExtractDialog(QDialog):
         file_buttons.addWidget(none_button)
         file_buttons.addStretch(1)
 
-        self.note = QLabel(
-            "ppm applies to one m/z or a comma-separated list. "
-            "An explicit range such as 250-300 sums that interval and does not use ppm. "
-            "MS level is MS1."
-        )
+        self.note = QLabel(_EXTRACT_HELP)
         self.note.setWordWrap(True)
         self.error = QLabel("")
         self.error.setWordWrap(True)
         self.error.setStyleSheet("color: #9b2c2c;")
+        # Reserved lines keep the controls still while the entry is typed.
+        for label, lines in ((self.note, 3), (self.error, 2)):
+            label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+            label.setMinimumHeight(lines * label.fontMetrics().lineSpacing())
 
         form = QFormLayout()
-        form.addRow("m/z", self.mz_edit)
+        form.addRow("m/z or formula", self.mz_edit)
+        form.addRow("Adduct", self.adduct)
         form.addRow("Tolerance", self.ppm)
         form.addRow("Polarity", self.polarity)
         form.addRow("MS level", QLabel("MS1"))
@@ -131,7 +148,10 @@ class ExtractDialog(QDialog):
         layout.addWidget(self.error)
         layout.addWidget(buttons)
 
+        self._formula = False
+        self._user_polarity = self.polarity.currentIndex()
         self.mz_edit.textChanged.connect(self._refresh_note)
+        self.adduct.currentIndexChanged.connect(self._refresh_note)
         self.ppm.valueChanged.connect(self._refresh_note)
         self.polarity.currentIndexChanged.connect(self._refresh_note)
         self.merge.toggled.connect(self._refresh_note)
@@ -150,23 +170,44 @@ class ExtractDialog(QDialog):
                 chosen.append(int(item.data(Qt.ItemDataRole.UserRole)))
         return chosen
 
+    def _sync_adduct(self, formula: bool) -> None:
+        """A formula's adduct decides the polarity; otherwise the polarity decides the default adduct."""
+        with QSignalBlocker(self.polarity), QSignalBlocker(self.adduct):
+            if formula != self._formula:
+                self._formula = formula
+                if formula:
+                    self._user_polarity = self.polarity.currentIndex()
+                else:
+                    self.polarity.setCurrentIndex(self._user_polarity)
+                self.adduct.setEnabled(formula)
+                self.polarity.setEnabled(not formula)
+            wanted = self.polarity.currentData()
+            chosen = adduct_named(self.adduct.currentData()).polarity
+            if formula:
+                self.polarity.setCurrentIndex(self.polarity.findData(chosen))
+            elif wanted not in ("all", chosen):
+                default = next(adduct.name for adduct in ADDUCTS if adduct.polarity == wanted)
+                self.adduct.setCurrentIndex(self.adduct.findData(default))
+
     def _refresh_note(self) -> None:
         text = self.mz_edit.text().strip()
         self.error.setText("")
+        formula = is_formula_entry(text)
+        self._sync_adduct(formula)
         if not text:
             self.ppm.setEnabled(True)
             self.merge.setEnabled(False)
-            self.note.setText(
-                "ppm applies to one m/z or a comma-separated list. "
-                "An explicit range such as 250-300 sums that interval and does not use ppm. "
-                "MS level is MS1."
-            )
+            self.note.setText(_EXTRACT_HELP)
             return
         try:
-            target = parse_targets(text, float(self.ppm.value()))
-        except ValueError:
+            target = parse_targets(text, float(self.ppm.value()), self.adduct.currentData())
+        except ValueError as exc:
             self.ppm.setEnabled(True)
             self.merge.setEnabled(False)
+            self.note.setText(_EXTRACT_HELP)
+            if formula:
+                # A calculated m/z is shown before extraction, so its absence is explained too.
+                self.error.setText(str(exc))
             return
         if isinstance(target, MzRange):
             self.ppm.setEnabled(False)
@@ -188,7 +229,7 @@ class ExtractDialog(QDialog):
 
     def accept(self) -> None:
         try:
-            self._target = parse_targets(self.mz_edit.text(), float(self.ppm.value()))
+            self._target = parse_targets(self.mz_edit.text(), float(self.ppm.value()), self.adduct.currentData())
         except ValueError as exc:
             self.error.setText(str(exc))
             return
@@ -205,6 +246,7 @@ class ExtractDialog(QDialog):
             "polarity": self.polarity.currentData(),
             "merge": self.merge.isChecked() and not isinstance(self._target, MzRange),
             "file_ids": self.checked_file_ids(),
+            "adduct": self.adduct.currentData() if self._formula else None,
         }
 
 
