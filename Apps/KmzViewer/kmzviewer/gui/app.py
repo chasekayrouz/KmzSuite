@@ -1512,11 +1512,10 @@ class MainWindow(QMainWindow):
             action = menu.addAction(title, callback)
             action.setEnabled(bool(trace_ids))
         menu.addSeparator()
-        if len(file_ids) == 1:
-            file_id = file_ids[0]
-            menu.addAction("Choose source color…", lambda: self.choose_file_color(file_id))
-            if not self.session.has_tic(file_id):
-                menu.addAction("Restore TIC MS1", lambda: self.restore_tic(file_id))
+        if file_ids:
+            menu.addAction("Choose source color…", lambda: self.choose_file_colors(file_ids))
+        if len(file_ids) == 1 and not self.session.has_tic(file_ids[0]):
+            menu.addAction("Restore TIC MS1", lambda: self.restore_tic(file_ids[0]))
         close = menu.addAction("Close file" if len(file_ids) == 1 else "Close selected files",
                                lambda: self.close_files(file_ids))
         close.setEnabled(bool(file_ids) and not self._busy)
@@ -1561,18 +1560,30 @@ class MainWindow(QMainWindow):
         self._refresh_all()
 
     def choose_file_color(self, file_id: int) -> None:
-        loaded = self.session.files.get(file_id)
-        if loaded is None:
+        self.choose_file_colors([file_id])
+
+    def choose_file_colors(self, file_ids: list[int]) -> None:
+        files = [self.session.files[fid] for fid in file_ids if fid in self.session.files]
+        if not files:
             return
-        color = QColorDialog.getColor(QColor(loaded.color), self, "Chromatogram color — " + loaded.name)
+        title = "Chromatogram color — " + files[0].name if len(files) == 1 else f"Source color for {len(files)} files"
+        color = QColorDialog.getColor(QColor(files[0].color), self, title)
         if color.isValid():
-            self.set_file_color(file_id, color.name())
+            self.set_file_colors(file_ids, color.name())
 
     def set_file_color(self, file_id: int, color: str) -> None:
-        self.session.set_file_color(file_id, color)
-        self.plots.update_colors({trace.trace_id: trace.color for _, trace in self.session.ordered_traces()})
-        self.spectrum.update_colors({fid: loaded.color for fid, loaded in self.session.files.items()})
-        self.dad_spectrum.update_colors({fid: loaded.color for fid, loaded in self.session.files.items()})
+        self.set_file_colors([file_id], color)
+
+    def set_file_colors(self, file_ids: list[int], color: str) -> None:
+        colors = {fid: color for fid in file_ids if fid in self.session.files}
+        if not colors:
+            return
+        for fid in colors:
+            self.session.set_file_color(fid, color)
+        self.plots.update_colors({trace.trace_id: color for fid in colors
+                                  for trace in self.session.files[fid].traces})
+        self.spectrum.update_colors(colors)
+        self.dad_spectrum.update_colors(colors)
         self._sync_tree_colors()
 
     def _toggle_emphasis(self, trace_id: int) -> None:

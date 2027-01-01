@@ -265,6 +265,49 @@ def test_color_overrides_survive_new_extraction_but_source_command_resets_them(v
     assert {t.color for t in files[0].traces} == {"#123456"}
 
 
+@pytest.mark.parametrize("grouping", ["file", "type"])
+def test_shift_selection_changes_whole_sources_in_one_step(viewer, monkeypatch, grouping):
+    w, files = viewer
+    w.set_grouping(grouping)
+    w.set_spectrum_visibility(list(w.session.files), detector="ms1", visible=True)
+    hidden = files[1].traces[-1]
+    w.set_trace_visibility({hidden.trace_id})
+    w.set_trace_colors({hidden.trace_id, files[2].traces[-1].trace_id}, "#b12345")
+    first = w.tree.topLevelItem(0)
+    last = first.child(1) if grouping == "type" else w.tree.topLevelItem(1)
+    click_item(w, first.child(0))
+    click_item(w, last, Qt.KeyboardModifier.ShiftModifier)
+    settled(w)
+    keys = selected_keys(w)
+    before = [f.color for f in files]
+    curves = dict(w.plots._curves)
+    menu = w._selection_menu(last)
+    choose = action(menu, "Choose source color…")
+    prompts = []
+
+    def pick(initial, parent, title):
+        prompts.append((initial.name(), title))
+        return QColor() if len(prompts) == 1 else QColor("#123456")
+
+    monkeypatch.setattr(QColorDialog, "getColor", pick)
+    updates = []
+    update = w.plots.update_colors
+    monkeypatch.setattr(w.plots, "update_colors", lambda colors: (updates.append(colors), update(colors)))
+    choose.trigger()  # Cancel the first picker.
+    assert not updates and [f.color for f in files] == before and hidden.color == "#b12345"
+    choose.trigger()
+    menu.deleteLater()
+    assert prompts == [(before[0], "Source color for 2 files")] * 2
+    assert updates == [{t.trace_id: "#123456" for f in files[:2] for t in f.traces}]
+    assert [f.color for f in files] == ["#123456", "#123456", before[2]]
+    assert all(t.color == "#123456" for f in files[:2] for t in f.traces)
+    assert files[2].traces[-1].color == "#b12345"
+    assert [frame.color for frame in w.spectrum._frames] == [f.color for f in files]
+    assert not hidden.visible and selected_keys(w) == keys and w.plots._curves == curves
+    assert all(curves[t.trace_id].opts["pen"].color().name() == t.color
+               for _, t in w.session.ordered_traces(visible_only=True))
+
+
 def test_right_click_keeps_group_and_empty_sources_remain_extractable(viewer):
     from PySide6.QtWidgets import QMenu
     w, files = viewer

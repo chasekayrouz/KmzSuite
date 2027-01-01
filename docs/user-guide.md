@@ -128,6 +128,10 @@ If you built KmzSuite from source, use `~/Applications/KmzSuite/kmzconvert` inst
 - In the navigator, group traces by file or by chromatogram type, drag files to
   reorder them, or use **Sort files A–Z**. **Remove/Show/Hide…** manages many
   traces at once.
+- Click a row and Shift-click the last row in a range, or Cmd-click separate rows.
+  Right-click the selection and choose **Choose source color…** to give all traces
+  and spectra from those files the same color, including future extractions.
+  Use **Change selected color…** to recolor only the selected chromatograms.
 
 ### Inspect MS1 spectra
 
